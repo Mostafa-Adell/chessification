@@ -9,6 +9,7 @@ const { spawn } = require('child_process');
 const PORT = +process.env.PORT || 3000;
 const OLLAMA = (process.env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, '');
 const ROOT = __dirname;
+const PUBLIC_DIR = path.join(ROOT, 'public');
 const JOBS_DIR = path.join(os.tmpdir(), 'chessification-jobs');
 const SCRIPT = path.join(ROOT, 'chess-review.js');
 fs.mkdirSync(JOBS_DIR, { recursive: true });
@@ -16,14 +17,45 @@ fs.mkdirSync(JOBS_DIR, { recursive: true });
 const jobs = {};
 const IS_VERCEL = !!process.env.VERCEL;
 
+const MIME = {
+  '.js': 'application/javascript; charset=utf-8',
+  '.wasm': 'application/wasm',
+  '.css': 'text/css; charset=utf-8',
+  '.html': 'text/html; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+};
+
+function serveStatic(res, urlPath) {
+  if (!fs.existsSync(PUBLIC_DIR)) return false;
+  const rel = urlPath.replace(/^\/+/, '');
+  if (!rel) return false;
+  const full = path.resolve(PUBLIC_DIR, rel);
+  const pubRoot = path.resolve(PUBLIC_DIR) + path.sep;
+  if (!full.startsWith(pubRoot)) return false;
+  if (!fs.existsSync(full) || !fs.statSync(full).isFile()) return false;
+  const ext = path.extname(full).toLowerCase();
+  res.writeHead(200, { 'Content-Type': MIME[ext] || 'application/octet-stream' });
+  fs.createReadStream(full).pipe(res);
+  return true;
+}
+
 function json(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json' });
   res.end(JSON.stringify(obj));
 }
+
 function readBody(req, limit = 5e6) {
   return new Promise((resolve, reject) => {
     let b = '';
-    req.on('data', d => { b += d; if (b.length > limit) { reject(new Error('too large')); req.destroy(); } });
+    req.on('data', d => {
+      b += d;
+      if (b.length > limit) {
+        reject(new Error('too large'));
+        req.destroy();
+      }
+    });
     req.on('end', () => resolve(b));
     req.on('error', reject);
   });
@@ -37,11 +69,16 @@ function startJob(opts) {
   fs.writeFileSync(pgnFile, opts.pgn);
 
   const args = [
-    SCRIPT, pgnFile,
-    '--depth', String(opts.depth),
-    '--provider', opts.provider,
-    '--explain', opts.explain,
-    '--ollama', OLLAMA
+    SCRIPT,
+    pgnFile,
+    '--depth',
+    String(opts.depth),
+    '--provider',
+    opts.provider,
+    '--explain',
+    opts.explain,
+    '--ollama',
+    OLLAMA,
   ];
   if (opts.model && opts.explain !== 'none') args.push('--model', opts.model);
   if (opts.apiKey && opts.provider === 'gemini') args.push('--api-key', opts.apiKey);
@@ -65,12 +102,20 @@ function startJob(opts) {
   job.child = child;
   child.stdout.on('data', feed);
   child.stderr.on('data', feed);
-  child.on('error', e => { job.error = e.message; job.done = true; });
+  child.on('error', e => {
+    job.error = e.message;
+    job.done = true;
+  });
   child.on('close', code => {
-    job.files = fs.readdirSync(dir).filter(f => /-review\.html$/.test(f))
-      .sort((a, b) => (+/game(\d+)/.exec(a)[1]) - (+/game(\d+)/.exec(b)[1]));
-    if (!job.files.length) job.error = 'No game could be analysed. Is the PGN valid? Last output: ' + job.log.slice(-3).join(' | ');
-    else if (code !== 0 && code !== null) job.error = 'Finished with warnings (exit ' + code + ')';
+    job.files = fs
+      .readdirSync(dir)
+      .filter(f => /-review\.html$/.test(f))
+      .sort((a, b) => +/game(\d+)/.exec(a)[1] - +/game(\d+)/.exec(b)[1]);
+    if (!job.files.length) {
+      job.error = 'No game could be analysed. Is the PGN valid? Last output: ' + job.log.slice(-3).join(' | ');
+    } else if (code !== 0 && code !== null) {
+      job.error = 'Finished with warnings (exit ' + code + ')';
+    }
     job.done = true;
   });
   return job;
@@ -81,6 +126,9 @@ const server = http.createServer(async (req, res) => {
     const url = new URL(req.url, 'http://localhost');
     const p = url.pathname;
 
+    if (req.method === 'GET' && serveStatic(res, p)) {
+      return;
+    }
     if (req.method === 'GET' && (p === '/' || p === '/api/index.js')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(INDEX);
@@ -96,13 +144,13 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'POST' && p === '/start') {
       if (IS_VERCEL) {
-        return json(res, 400, { error: 'Local Stockfish worker runs on your machine / .exe. On Vercel, use Gemini API or download the local app.' });
+        return json(res, 400, { error: 'Use browser WASM analysis online or download the local app for server-side jobs.' });
       }
       const b = JSON.parse(await readBody(req));
       const depth = Math.max(8, Math.min(24, parseInt(b.depth, 10) || 18));
       const explain = ['bad', 'all', 'every', 'none'].includes(b.explain) ? b.explain : 'bad';
       const provider = ['ollama', 'gemini', 'none'].includes(b.provider) ? b.provider : 'ollama';
-      const me = /^[\w.-]{0,40}$/.test(b.me || '') ? (b.me || '') : '';
+      const me = /^[\w.-]{0,40}$/.test(b.me || '') ? b.me || '' : '';
       const model = /^[\w.:\/-]{1,80}$/.test(b.model || '') ? b.model : '';
       const apiKey = String(b.apiKey || '').trim();
       if (typeof b.pgn !== 'string' || !/[a-hKQRBNO][a-h1-8x=O-]*/.test(b.pgn) || b.pgn.length < 10) {
@@ -124,11 +172,15 @@ const server = http.createServer(async (req, res) => {
     }
     if (req.method === 'GET' && (m = /^\/result\/(\w+)\/([\w.-]+\.html)$/.exec(p))) {
       const job = jobs[m[1]];
-      if (!job || !job.files.includes(m[2])) { res.writeHead(404); return res.end('Not found'); }
+      if (!job || !job.files.includes(m[2])) {
+        res.writeHead(404);
+        return res.end('Not found');
+      }
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(fs.readFileSync(path.join(job.dir, m[2])));
     }
-    res.writeHead(404); res.end('Not found');
+    res.writeHead(404);
+    res.end('Not found');
   } catch (e) {
     json(res, 500, { error: e.message });
   }
@@ -197,7 +249,7 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   <button class="dl-btn" id="dlOpen" title="Download Chessification">&#11015; Download</button>
   <div class="brand">&#9823; <span>Chessification</span></div>
  </div>
- <div class="hint" style="margin:0">Stockfish + Local AI / Gemini</div>
+ <div class="hint" id="modeBadge" style="margin:0">Stockfish + Local AI / Gemini</div>
 </div>
 
 <div class="page" id="setup">
@@ -228,7 +280,7 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
 
   <div id="ollama-opts" class="row">
    <div><label for="model">Ollama Model</label><select id="model"></select><div class="hint" id="mhint">Requires Ollama installed &amp; running locally.</div></div>
-   <div><label for="depth">Stockfish Depth</label><input type="number" id="depth" value="18" min="8" max="24"><div class="hint">18 is balanced; 22+ is deeper.</div></div>
+   <div><label for="depth">Stockfish Depth</label><input type="number" id="depth" value="18" min="8" max="24"><div class="hint">18 is balanced; 14–16 is faster in browser WASM.</div></div>
   </div>
 
   <div id="gemini-opts" class="row" style="display:none">
@@ -238,7 +290,7 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
      <option value="gemini-3.8-flash">gemini-3.8-flash</option>
      <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
     </select>
-    <div class="hint">Depth: <span id="gDepthLabel">18</span> (set in Depth field)</div>
+    <div class="hint">Uses Depth setting above</div>
    </div>
   </div>
 
@@ -280,102 +332,362 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
 
 <div class="credit-badge">Project by Mostafa Adel</div>
 
-<script>
-var $=function(i){return document.getElementById(i);};
-var jobId=null,timer=null;
-try{
- $('me').value=localStorage.getItem('cr_me')||'';
- $('apiKey').value=localStorage.getItem('cr_gkey')||'';
- if(localStorage.getItem('cr_gmodel'))$('geminiModel').value=localStorage.getItem('cr_gmodel');
-}catch(e){}
+<script type="module">
+import { Chess } from 'https://esm.sh/chess.js@1.4.0';
 
-$('provider').onchange=function(){
- var v=this.value;
- $('ollama-opts').style.display=v==='ollama'?'grid':'none';
- $('gemini-opts').style.display=v==='gemini'?'grid':'none';
+var $ = function(i){ return document.getElementById(i); };
+var isOnlineHosted = !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+var jobId = null, timer = null, browserCancelled = false, activeBrowserEngine = null;
+
+if (isOnlineHosted) {
+  $('modeBadge').textContent = 'Browser WASM Stockfish + Gemini';
+  if ($('provider').value === 'ollama') {
+    $('provider').value = 'gemini';
+    $('ollama-opts').style.display = 'none';
+    $('gemini-opts').style.display = 'grid';
+  }
+}
+
+try {
+  $('me').value = localStorage.getItem('cr_me') || '';
+  $('apiKey').value = localStorage.getItem('cr_gkey') || '';
+  if (localStorage.getItem('cr_gmodel')) $('geminiModel').value = localStorage.getItem('cr_gmodel');
+} catch (e) {}
+
+$('provider').onchange = function() {
+  var v = this.value;
+  $('ollama-opts').style.display = v === 'ollama' ? 'grid' : 'none';
+  $('gemini-opts').style.display = v === 'gemini' ? 'grid' : 'none';
 };
 
-fetch('/models').then(function(r){return r.json();}).then(function(j){
- var sel=$('model');
- if(!j.ok||!j.models.length){
-  $('warn').style.display='block';
-  $('warn').textContent='Offline AI Notice: Ollama was not detected. To run offline with AI explanations, install Ollama and run: ollama pull qwen3:8b — or switch AI Provider to Gemini API.';
-  sel.innerHTML='<option value="qwen3:8b">qwen3:8b (not detected)</option>';
-  return;
- }
- var pick=j.models.filter(function(n){return /^qwen3/.test(n);})[0]||j.models[0];
- sel.innerHTML=j.models.map(function(n){return '<option value="'+n+'">'+n+'</option>';}).join('');
- sel.value=pick;
+fetch('/models').then(function(r){ return r.json(); }).then(function(j){
+  var sel = $('model');
+  if (!j.ok || !j.models.length) {
+    if (!isOnlineHosted) {
+      $('warn').style.display = 'block';
+      $('warn').textContent = 'Offline AI Notice: Ollama was not detected. To run offline with AI explanations, install Ollama and run: ollama pull qwen3:8b — or switch AI Provider to Gemini API.';
+    }
+    sel.innerHTML = '<option value="qwen3:8b">qwen3:8b (not detected)</option>';
+    return;
+  }
+  var pick = j.models.filter(function(n){ return /^qwen3/.test(n); })[0] || j.models[0];
+  sel.innerHTML = j.models.map(function(n){ return '<option value="' + n + '">' + n + '</option>'; }).join('');
+  sel.value = pick;
 }).catch(function(){});
 
-$('file').onchange=function(){var f=this.files[0];if(!f)return;var r=new FileReader();r.onload=function(){$('pgn').value=r.result;};r.readAsText(f);};
-
-$('dlOpen').onclick=function(){$('dlModal').style.display='flex';};
-$('dlClose').onclick=function(){$('dlModal').style.display='none';};
-$('dlConfirm').onclick=function(){
- $('dlModal').style.display='none';
- alert('Build Chessification.exe locally with Node SEA (node --build-sea sea-config.json) or host your release .exe/zip link here.');
+$('file').onchange = function(){
+  var f = this.files[0];
+  if (!f) return;
+  var r = new FileReader();
+  r.onload = function(){ $('pgn').value = r.result; };
+  r.readAsText(f);
 };
 
-function show(id,on){$(id).style.display=on?'block':'none';}
+$('dlOpen').onclick = function(){ $('dlModal').style.display = 'flex'; };
+$('dlClose').onclick = function(){ $('dlModal').style.display = 'none'; };
+$('dlConfirm').onclick = function(){
+  $('dlModal').style.display = 'none';
+  alert('Run locally with Node.js (node server.js), build a standalone Windows .exe via Node SEA, or link your GitHub release download here.');
+};
+
+function show(id, on){ $(id).style.display = on ? 'block' : 'none'; }
 function setProgress(line){
- var m=/(analysing position|re-checking deeper|explaining)[^0-9]*?(\d+)\/(\d+)/.exec(line||'');
- if(m){
-  var a=+m[2],b=+m[3]||1;
-  var label=m[1]==='explaining'?'AI is explaining moves ':(m[1]==='re-checking deeper'?'Stockfish deep re-check ':'Stockfish is analysing ');
-  var pct=m[1]==='explaining'?(75+25*a/b):(m[1]==='re-checking deeper'?(50+25*a/b):(50*a/b));
-  $('phase').textContent=label+a+' / '+b;
-  $('fill').style.width=pct+'%';
- } else if(line) $('phase').textContent=line.slice(0,95);
+  var m = /(analysing position|re-checking deeper|explaining)[^0-9]*?(\d+)\/(\d+)/.exec(line || '');
+  if (m) {
+    var a = +m[2], b = +m[3] || 1;
+    var label = m[1] === 'explaining' ? 'AI is explaining moves ' : 'Stockfish WASM analysing ';
+    var pct = m[1] === 'explaining' ? (75 + 25 * a / b) : (75 * a / b);
+    $('phase').textContent = label + a + ' / ' + b;
+    $('fill').style.width = pct + '%';
+  } else if (line) {
+    $('phase').textContent = line.slice(0, 95);
+  }
 }
 
-$('go').onclick=function(){
- try{
-  localStorage.setItem('cr_me',$('me').value);
-  localStorage.setItem('cr_gkey',$('apiKey').value);
-  localStorage.setItem('cr_gmodel',$('geminiModel').value);
- }catch(e){}
- var prov=$('provider').value;
- var chosenModel=prov==='gemini'?$('geminiModel').value:$('model').value;
- $('go').disabled=true;
- fetch('/start',{
-  method:'POST',
-  headers:{'Content-Type':'application/json'},
-  body:JSON.stringify({
-   pgn:$('pgn').value,
-   me:$('me').value.trim(),
-   provider:prov,
-   model:chosenModel,
-   apiKey:$('apiKey').value.trim(),
-   depth:$('depth').value,
-   explain:$('explain').value,
-   lite:$('lite').checked
+// ---------- Browser WASM Stockfish + Gemini Runner ----------
+function createBrowserStockfish() {
+  var worker = new Worker('/sf-worker.js');
+  var listener = null;
+  worker.onmessage = function(e) {
+    if (e.data && e.data.type === 'uci' && listener) listener(e.data.line);
+  };
+  function send(cmd) { worker.postMessage({ type: 'cmd', cmd: cmd }); }
+  function waitFor(cmd, re) {
+    return new Promise(function(resolve) {
+      listener = function(line) { if (re.test(line)) { listener = null; resolve(); } };
+      send(cmd);
+    });
+  }
+  function analyzeFen(fen, depth) {
+    return new Promise(function(resolve) {
+      var lines = {};
+      listener = function(line) {
+        if (line.startsWith('info') && line.includes(' pv ') && !/bound/.test(line)) {
+          var sc = / score (cp|mate) (-?\d+)/.exec(line);
+          if (!sc) return;
+          var mpv = +((/ multipv (\d+)/.exec(line) || [0, 1])[1]);
+          lines[mpv] = { kind: sc[1], val: +sc[2], pv: line.split(' pv ')[1].trim().split(' ') };
+        } else if (line.startsWith('bestmove')) {
+          listener = null;
+          resolve({ lines: lines, best: line.split(' ')[1] });
+        }
+      };
+      send('position fen ' + fen);
+      send('go depth ' + depth);
+    });
+  }
+  function terminate() {
+    listener = null;
+    worker.postMessage({ type: 'terminate' });
+  }
+  return { send: send, waitFor: waitFor, analyzeFen: analyzeFen, terminate: terminate };
+}
+
+async function explainMoveBrowser(facts, apiKey, model) {
+  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
+  var res = await fetch(url, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    body: JSON.stringify({
+      system_instruction: { parts: [{ text: 'You are Chessification\'s friendly chess coach explaining a move to a beginner (about 400 rating). Use ONLY the given facts. Write 2 to 4 short sentences in plain language. No headings or bullet points.' }] },
+      contents: [{ role: 'user', parts: [{ text: facts }] }],
+      generationConfig: { temperature: 0.2, maxOutputTokens: 280 }
+    })
+  });
+  if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
+  var j = await res.json();
+  return (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts && j.candidates[0].content.parts[0] && j.candidates[0].content.parts[0].text || '').trim();
+}
+
+function buildReviewHtmlBrowser(data) {
+  var json = JSON.stringify(data).replace(/</g, '\\u003c');
+  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chessification Review</title><style>' +
+    'body{margin:0;background:#262421;color:#f5f5f4;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:18px}' +
+    '.wrap{max-width:820px;margin:0 auto}.card{background:#302e2b;border:1px solid #423f3a;border-radius:12px;padding:16px;margin-bottom:14px}' +
+    'table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid #423f3a;text-align:left}' +
+    '.credit{position:fixed;left:14px;bottom:10px;background:#1c1917;border:1px solid #44403c;color:#a8a29e;font-size:12px;padding:5px 11px;border-radius:999px}' +
+    '</style></head><body><div class="wrap" id="app"></div><div class="credit">Project by Mostafa Adel</div>' +
+    '<script type="application/json" id="d">' + json + '<\/script><script>' +
+    'var D=JSON.parse(document.getElementById("d").textContent);' +
+    'var rows=D.moves.map(function(m){return "<tr><td>"+m.no+"</td><td>"+(m.mover==="w"?"White":"Black")+"</td><td><b>"+m.san+"</b></td><td>"+m.cls+"</td><td>"+m.evText+"</td><td>"+m.bestSan+"</td><td>"+(m.why||"")+"</td></tr>";}).join("");' +
+    'document.getElementById("app").innerHTML="<div class=\\"card\\"><h2>"+D.meta.white+" vs "+D.meta.black+" ("+(D.meta.result||"?")+")</h2><p style=\\"color:#a8a29e\\">"+D.meta.engine+(D.meta.model?" &middot; "+D.meta.model:"")+"</p></div>" + ' +
+    '"<div class=\\"card\\"><table><thead><tr><th>#</th><th>Side</th><th>Move</th><th>Rating</th><th>Eval</th><th>Best</th><th>Coach Note</th></tr></thead><tbody>"+rows+"</tbody></table></div>";' +
+    '<\/script></body></html>';
+}
+
+async function runBrowserReview(opts) {
+  browserCancelled = false;
+  var games = opts.pgn.split(/\n\s*\n(?=\[Event )/).map(function(s){ return s.trim(); }).filter(Boolean);
+  if (!games.length) throw new Error('Paste or load a PGN first.');
+
+  var W = function(cp){ return 1 / (1 + Math.exp(-0.00368208 * cp)); };
+  var cpOf = function(l){ return l.kind === 'mate' ? Math.sign(l.val) * 10000 : l.val; };
+  var NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
+  var ORDER = ['Great', 'Best', 'Excellent', 'Good', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder'];
+
+  var sf = createBrowserStockfish();
+  activeBrowserEngine = sf;
+  var htmlBlobs = [];
+
+  try {
+    setProgress('analysing position 0/1');
+    await sf.waitFor('uci', /uciok/);
+    sf.send('setoption name MultiPV value 2');
+    await sf.waitFor('isready', /readyok/);
+
+    for (var gIdx = 0; gIdx < games.length; gIdx++) {
+      if (browserCancelled) break;
+      var chess = new Chess();
+      chess.loadPgn(games[gIdx]);
+      var headers = chess.headers ? chess.headers() : (chess.getHeaders ? chess.getHeaders() : {});
+      var moves = chess.history({ verbose: true });
+      if (!moves.length) continue;
+
+      var fens = [moves[0].before].concat(moves.map(function(m){ return m.after; }));
+      sf.send('ucinewgame');
+      await sf.waitFor('isready', /readyok/);
+
+      var analyses = [];
+      for (var i = 0; i < fens.length; i++) {
+        if (browserCancelled) break;
+        setProgress('analysing position ' + i + '/' + (fens.length - 1));
+        var pos = new Chess(fens[i]);
+        if (pos.isGameOver()) {
+          analyses.push({ terminal: true, checkmate: pos.isCheckmate() });
+        } else {
+          analyses.push(await sf.analyzeFen(fens[i], opts.depth));
+        }
+      }
+      if (browserCancelled) break;
+
+      var rows = [];
+      for (var i = 0; i < moves.length; i++) {
+        var m = moves[i], A = analyses[i], B = analyses[i + 1], mover = m.color;
+        var played = m.from + m.to + (m.promotion || '');
+        var bestLineObj = (A.lines && A.lines[1]) || { kind: 'cp', val: 0, pv: [] };
+        var epBest = W(cpOf(bestLineObj));
+        var isBest = played === A.best;
+        var epAfter = B.terminal ? (B.checkmate ? 1 : 0.5) : (1 - W(cpOf((B.lines && B.lines[1]) || { kind: 'cp', val: 0 })));
+        var loss = isBest ? 0 : Math.max(0, epBest - epAfter);
+
+        var cls;
+        if (loss > 0.20) cls = 'Blunder';
+        else if (loss > 0.10) cls = 'Mistake';
+        else if (loss > 0.05) cls = 'Inaccuracy';
+        else if (loss > 0.02) cls = 'Good';
+        else if (loss > 0 && !isBest) cls = 'Excellent';
+        else cls = 'Best';
+
+        var evAfter = B.terminal
+          ? (B.checkmate ? 'mate' : '0.00')
+          : (((mover === 'w' ? -1 : 1) * cpOf((B.lines && B.lines[1]) || { kind: 'cp', val: 0 })) / 100).toFixed(2);
+
+        rows.push({
+          no: Math.floor(i / 2) + 1,
+          mover: mover,
+          san: m.san,
+          cls: cls,
+          bestSan: A.best || '',
+          evText: evAfter,
+          why: '',
+          facts: 'Move ' + (Math.floor(i / 2) + 1) + ' by ' + (mover === 'w' ? 'White' : 'Black') + ': played ' + m.san + ' (' + (NAME[m.piece] || m.piece) + ' from ' + m.from + ' to ' + m.to + '), rated ' + cls + '. Engine best: ' + (A.best || '') + '. Win chance lost: ' + (loss * 100).toFixed(1) + '%.'
+        });
+      }
+
+      var wantCls = opts.explain === 'every' ? ORDER : opts.explain === 'all' ? ['Inaccuracy', 'Mistake', 'Miss', 'Blunder'] : opts.explain === 'bad' ? ['Mistake', 'Miss', 'Blunder'] : [];
+      var todo = (wantCls.length && opts.provider === 'gemini' && opts.apiKey)
+        ? rows.filter(function(r){ return wantCls.indexOf(r.cls) !== -1; })
+        : [];
+
+      for (var k = 0; k < todo.length; k++) {
+        if (browserCancelled) break;
+        setProgress('explaining ' + (k + 1) + '/' + todo.length);
+        try {
+          todo[k].why = await explainMoveBrowser(todo[k].facts, opts.apiKey, opts.model);
+        } catch (err) {
+          todo[k].why = '(Explanation error: ' + err.message + ')';
+        }
+        if (k + 1 < todo.length) {
+          await new Promise(function(r){ setTimeout(r, 3500); });
+        }
+      }
+
+      var html = buildReviewHtmlBrowser({
+        meta: {
+          white: headers.White || 'White',
+          black: headers.Black || 'Black',
+          result: headers.Result || '',
+          engine: 'Stockfish WASM (depth ' + opts.depth + ')',
+          model: todo.length ? opts.model : ''
+        },
+        moves: rows
+      });
+      htmlBlobs.push(URL.createObjectURL(new Blob([html], { type: 'text/html' })));
+    }
+  } finally {
+    sf.terminate();
+    activeBrowserEngine = null;
+  }
+  return htmlBlobs;
+}
+
+$('go').onclick = async function() {
+  try {
+    localStorage.setItem('cr_me', $('me').value);
+    localStorage.setItem('cr_gkey', $('apiKey').value);
+    localStorage.setItem('cr_gmodel', $('geminiModel').value);
+  } catch (e) {}
+
+  var prov = $('provider').value;
+  var chosenModel = prov === 'gemini' ? $('geminiModel').value : $('model').value;
+  var payload = {
+    pgn: $('pgn').value,
+    me: $('me').value.trim(),
+    provider: prov,
+    model: chosenModel,
+    apiKey: $('apiKey').value.trim(),
+    depth: $('depth').value,
+    explain: $('explain').value,
+    lite: $('lite').checked
+  };
+
+  $('go').disabled = true;
+  show('prog', true);
+  $('fill').style.width = '3%';
+  $('plog').textContent = '';
+  $('phase').textContent = 'Starting Stockfish...';
+
+  if (isOnlineHosted) {
+    try {
+      var urls = await runBrowserReview(payload);
+      $('go').disabled = false;
+      show('prog', false);
+      if (!urls.length) { alert('No game could be analysed.'); return; }
+      $('setup').style.display = 'none';
+      $('viewer').style.display = 'flex';
+      var g = $('games');
+      g.innerHTML = urls.map(function(u, i){ return '<option value="' + u + '">Game ' + (i + 1) + ' of ' + urls.length + '</option>'; }).join('');
+      g.style.display = urls.length > 1 ? 'inline-block' : 'none';
+      g.onchange = function(){ $('frame').src = g.value; };
+      $('frame').src = urls[0];
+    } catch (e) {
+      $('go').disabled = false;
+      $('phase').innerHTML = '<span class="err">' + e.message + '</span>';
+    }
+    return;
+  }
+
+  fetch('/start', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload)
   })
- }).then(function(r){return r.json();}).then(function(j){
-  if(j.error){alert(j.error);$('go').disabled=false;return;}
-  jobId=j.id;show('prog',true);$('fill').style.width='3%';$('plog').textContent='';$('phase').textContent='Starting Stockfish...';
-  timer=setInterval(poll,700);
- }).catch(function(e){alert('Error: '+e.message);$('go').disabled=false;});
+    .then(function(r){ return r.json(); })
+    .then(function(j){
+      if (j.error) { alert(j.error); $('go').disabled = false; show('prog', false); return; }
+      jobId = j.id;
+      timer = setInterval(poll, 700);
+    })
+    .catch(function(e){ alert('Error: ' + e.message); $('go').disabled = false; });
 };
 
-function poll(){
- fetch('/status/'+jobId).then(function(r){return r.json();}).then(function(s){
-  setProgress(s.progress);$('plog').textContent=(s.log||[]).join('\n');
-  if(!s.done)return;
-  clearInterval(timer);$('go').disabled=false;
-  if(!s.files.length){show('prog',true);$('phase').innerHTML='<span class="err">'+(s.error||'Failed')+'</span>';return;}
-  openViewer(s.files);
- });
+function poll() {
+  fetch('/status/' + jobId)
+    .then(function(r){ return r.json(); })
+    .then(function(s){
+      setProgress(s.progress);
+      $('plog').textContent = (s.log || []).join('\n');
+      if (!s.done) return;
+      clearInterval(timer);
+      $('go').disabled = false;
+      if (!s.files.length) {
+        show('prog', true);
+        $('phase').innerHTML = '<span class="err">' + (s.error || 'Failed') + '</span>';
+        return;
+      }
+      show('prog', false);
+      $('setup').style.display = 'none';
+      $('viewer').style.display = 'flex';
+      var g = $('games');
+      g.innerHTML = s.files.map(function(f, i){ return '<option value="/result/' + jobId + '/' + f + '">Game ' + (i + 1) + ' of ' + s.files.length + '</option>'; }).join('');
+      g.style.display = s.files.length > 1 ? 'inline-block' : 'none';
+      g.onchange = function(){ $('frame').src = g.value; };
+      $('frame').src = '/result/' + jobId + '/' + s.files[0];
+    });
 }
 
-function openViewer(files){
- show('prog',false);$('setup').style.display='none';$('viewer').style.display='flex';
- var g=$('games');g.innerHTML=files.map(function(f,i){return '<option value="'+f+'">Game '+(i+1)+' of '+files.length+'</option>';}).join('');
- g.style.display=files.length>1?'inline-block':'none';
- g.onchange=function(){$('frame').src='/result/'+jobId+'/'+g.value;};
- $('frame').src='/result/'+jobId+'/'+files[0];
-}
+$('again').onclick = function() {
+  $('viewer').style.display = 'none';
+  $('setup').style.display = 'block';
+  $('frame').src = 'about:blank';
+};
 
-$('again').onclick=function(){$('viewer').style.display='none';$('setup').style.display='block';$('frame').src='about:blank';};
-$('cancel').onclick=function(){if(jobId)fetch('/cancel/'+jobId,{method:'POST'});clearInterval(timer);show('prog',false);$('go').disabled=false;};
+$('cancel').onclick = function() {
+  browserCancelled = true;
+  if (activeBrowserEngine) activeBrowserEngine.terminate();
+  if (jobId) fetch('/cancel/' + jobId, { method: 'POST' });
+  clearInterval(timer);
+  show('prog', false);
+  $('go').disabled = false;
+};
 </script></body></html>`;
