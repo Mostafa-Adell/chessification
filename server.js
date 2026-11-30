@@ -1,0 +1,381 @@
+#!/usr/bin/env node
+const http = require('http');
+const fs = require('fs');
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn } = require('child_process');
+
+const PORT = +process.env.PORT || 3000;
+const OLLAMA = (process.env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, '');
+const ROOT = __dirname;
+const JOBS_DIR = path.join(os.tmpdir(), 'chessification-jobs');
+const SCRIPT = path.join(ROOT, 'chess-review.js');
+fs.mkdirSync(JOBS_DIR, { recursive: true });
+
+const jobs = {};
+const IS_VERCEL = !!process.env.VERCEL;
+
+function json(res, code, obj) {
+  res.writeHead(code, { 'Content-Type': 'application/json' });
+  res.end(JSON.stringify(obj));
+}
+function readBody(req, limit = 5e6) {
+  return new Promise((resolve, reject) => {
+    let b = '';
+    req.on('data', d => { b += d; if (b.length > limit) { reject(new Error('too large')); req.destroy(); } });
+    req.on('end', () => resolve(b));
+    req.on('error', reject);
+  });
+}
+
+function startJob(opts) {
+  const id = crypto.randomBytes(6).toString('hex');
+  const dir = path.join(JOBS_DIR, id);
+  fs.mkdirSync(dir, { recursive: true });
+  const pgnFile = path.join(dir, 'game.pgn');
+  fs.writeFileSync(pgnFile, opts.pgn);
+
+  const args = [
+    SCRIPT, pgnFile,
+    '--depth', String(opts.depth),
+    '--provider', opts.provider,
+    '--explain', opts.explain,
+    '--ollama', OLLAMA
+  ];
+  if (opts.model && opts.explain !== 'none') args.push('--model', opts.model);
+  if (opts.apiKey && opts.provider === 'gemini') args.push('--api-key', opts.apiKey);
+  if (opts.me) args.push('--me', opts.me);
+  if (opts.lite) args.push('--lite');
+
+  const job = { id, dir, log: [], progress: 'Starting...', done: false, error: null, files: [], child: null };
+  jobs[id] = job;
+
+  const feed = d => {
+    for (const l of String(d).split(/[\r\n]+/)) {
+      const t = l.trim();
+      if (!t) continue;
+      job.log.push(t);
+      if (job.log.length > 300) job.log.shift();
+      job.progress = t;
+    }
+  };
+
+  const child = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+  job.child = child;
+  child.stdout.on('data', feed);
+  child.stderr.on('data', feed);
+  child.on('error', e => { job.error = e.message; job.done = true; });
+  child.on('close', code => {
+    job.files = fs.readdirSync(dir).filter(f => /-review\.html$/.test(f))
+      .sort((a, b) => (+/game(\d+)/.exec(a)[1]) - (+/game(\d+)/.exec(b)[1]));
+    if (!job.files.length) job.error = 'No game could be analysed. Is the PGN valid? Last output: ' + job.log.slice(-3).join(' | ');
+    else if (code !== 0 && code !== null) job.error = 'Finished with warnings (exit ' + code + ')';
+    job.done = true;
+  });
+  return job;
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    const p = url.pathname;
+
+    if (req.method === 'GET' && (p === '/' || p === '/api/index.js')) {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(INDEX);
+    }
+    if (req.method === 'GET' && p === '/models') {
+      try {
+        const r = await fetch(OLLAMA + '/api/tags', { signal: AbortSignal.timeout(2500) });
+        const j = await r.json();
+        return json(res, 200, { ok: true, models: (j.models || []).map(m => m.name) });
+      } catch (e) {
+        return json(res, 200, { ok: false, models: [] });
+      }
+    }
+    if (req.method === 'POST' && p === '/start') {
+      if (IS_VERCEL) {
+        return json(res, 400, { error: 'Local Stockfish worker runs on your machine / .exe. On Vercel, use Gemini API or download the local app.' });
+      }
+      const b = JSON.parse(await readBody(req));
+      const depth = Math.max(8, Math.min(24, parseInt(b.depth, 10) || 18));
+      const explain = ['bad', 'all', 'every', 'none'].includes(b.explain) ? b.explain : 'bad';
+      const provider = ['ollama', 'gemini', 'none'].includes(b.provider) ? b.provider : 'ollama';
+      const me = /^[\w.-]{0,40}$/.test(b.me || '') ? (b.me || '') : '';
+      const model = /^[\w.:\/-]{1,80}$/.test(b.model || '') ? b.model : '';
+      const apiKey = String(b.apiKey || '').trim();
+      if (typeof b.pgn !== 'string' || !/[a-hKQRBNO][a-h1-8x=O-]*/.test(b.pgn) || b.pgn.length < 10) {
+        return json(res, 400, { error: 'Paste or load a PGN first.' });
+      }
+      const job = startJob({ pgn: b.pgn, depth, explain, provider, me, model, apiKey, lite: !!b.lite });
+      return json(res, 200, { id: job.id });
+    }
+    let m;
+    if (req.method === 'GET' && (m = /^\/status\/(\w+)$/.exec(p))) {
+      const job = jobs[m[1]];
+      if (!job) return json(res, 404, { error: 'unknown job' });
+      return json(res, 200, { done: job.done, error: job.error, progress: job.progress, log: job.log.slice(-6), files: job.files });
+    }
+    if (req.method === 'POST' && (m = /^\/cancel\/(\w+)$/.exec(p))) {
+      const job = jobs[m[1]];
+      if (job && job.child && !job.done) job.child.kill();
+      return json(res, 200, { ok: true });
+    }
+    if (req.method === 'GET' && (m = /^\/result\/(\w+)\/([\w.-]+\.html)$/.exec(p))) {
+      const job = jobs[m[1]];
+      if (!job || !job.files.includes(m[2])) { res.writeHead(404); return res.end('Not found'); }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(fs.readFileSync(path.join(job.dir, m[2])));
+    }
+    res.writeHead(404); res.end('Not found');
+  } catch (e) {
+    json(res, 500, { error: e.message });
+  }
+});
+
+if (!IS_VERCEL) {
+  server.listen(PORT, '127.0.0.1', () => {
+    console.log('Chessification running: http://localhost:' + PORT);
+    console.log('Ollama: ' + OLLAMA + '   (Ctrl+C to stop)');
+  });
+}
+
+module.exports = server;
+
+const INDEX = String.raw`<!doctype html>
+<html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Chessification</title>
+<style>
+:root{
+  --bg:#1c1917;--fg:#f5f5f4;--card:#292524;--muted:#a8a29e;--line:#44403c;
+  --accent:#81b64c;--accent-hover:#93c95c;--warn-bg:#3b290e;--warn-fg:#fde68a;--warn-bd:#b45309
+}
+*{box-sizing:border-box}
+html,body{height:100%;margin:0;background:var(--bg);color:var(--fg);font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+.topbar{display:flex;align-items:center;justify-content:space-between;padding:12px 18px;border-bottom:1px solid var(--line);background:rgba(41,37,36,.85);backdrop-filter:blur(8px);position:sticky;top:0;z-index:20}
+.brand-wrap{display:flex;align-items:center;gap:12px}
+.brand{font-size:18px;font-weight:800;letter-spacing:-.01em;display:flex;align-items:center;gap:8px}
+.brand span{color:var(--accent)}
+button{font:inherit;padding:8px 14px;border-radius:8px;border:1px solid var(--line);background:var(--card);color:var(--fg);cursor:pointer;font-weight:600;transition:.15s}
+button:hover:not(:disabled){background:#383330;border-color:#666}
+button.dl-btn{background:#2f3b24;border-color:#5a8235;color:#d9f99d;font-size:13px;padding:7px 12px}
+button.dl-btn:hover{background:#3b4b2c}
+button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;width:100%;margin-top:14px;padding:11px}
+button.primary:hover:not(:disabled){background:var(--accent-hover)}
+button:disabled{opacity:.45;cursor:default}
+.page{max-width:740px;width:100%;margin:0 auto;padding:22px 16px 64px}
+h1{font-size:24px;margin:4px 0 6px}
+.sub{color:var(--muted);margin:0 0 18px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px;box-shadow:0 6px 20px rgba(0,0,0,.22)}
+label{display:block;font-weight:600;font-size:13px;margin:0 0 5px}
+textarea,input[type=text],input[type=password],input[type=number],select{width:100%;font:inherit;color:var(--fg);background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font-size:12.5px;resize:vertical}
+.row{display:grid;grid-template-columns:1fr 1fr;gap:12px;margin-top:12px}
+@media (max-width:560px){.row{grid-template-columns:1fr}}
+.hint{color:var(--muted);font-size:12px;margin-top:4px}
+.chk{display:flex;gap:8px;align-items:center;margin-top:12px;font-size:14px}.chk input{width:auto}
+.warn-box{background:var(--warn-bg);color:var(--warn-fg);border:1px solid var(--warn-bd);border-radius:10px;padding:11px 13px;font-size:13px;margin-top:12px}
+.bar{height:10px;background:var(--line);border-radius:99px;overflow:hidden;margin:12px 0 8px}
+.bar>div{height:100%;width:3%;background:var(--accent);transition:width .3s}
+.log{font:12px ui-monospace,Menlo,Consolas,monospace;color:var(--muted);white-space:pre-wrap;word-break:break-word}
+.err{color:#f87171;font-weight:600}
+#viewer{display:none;flex-direction:column;height:calc(100vh - 57px)}
+.vtop{display:flex;gap:10px;align-items:center;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--card)}
+#frame{flex:1;border:0;width:100%;min-height:0}
+.modal-bg{display:none;position:fixed;inset:0;background:rgba(0,0,0,.68);z-index:100;align-items:center;justify-content:center;padding:16px}
+.modal{background:var(--card);border:1px solid var(--line);border-radius:14px;max-width:480px;width:100%;padding:20px;box-shadow:0 16px 40px rgba(0,0,0,.5)}
+.modal h2{margin:0 0 8px;font-size:18px}
+.modal p{margin:0 0 12px;font-size:13.5px;color:var(--muted)}
+.modal .warn-box{margin:0 0 14px}
+.modal-actions{display:flex;gap:10px;justify-content:flex-end;flex-wrap:wrap}
+.credit-badge{position:fixed;left:14px;bottom:10px;background:rgba(28,25,23,.92);border:1px solid var(--line);color:var(--muted);font-size:12px;font-weight:600;padding:5px 11px;border-radius:999px;z-index:50;backdrop-filter:blur(6px)}
+</style></head><body>
+<div class="topbar">
+ <div class="brand-wrap">
+  <button class="dl-btn" id="dlOpen" title="Download Chessification">&#11015; Download</button>
+  <div class="brand">&#9823; <span>Chessification</span></div>
+ </div>
+ <div class="hint" style="margin:0">Stockfish + Local AI / Gemini</div>
+</div>
+
+<div class="page" id="setup">
+ <h1>Chessification</h1>
+ <p class="sub">Analyze your games with Stockfish and get coaching explanations using a local Ollama AI model or the Gemini API.</p>
+ <div class="card">
+  <label for="pgn">Game (PGN)</label>
+  <textarea id="pgn" placeholder="Paste PGN here (Chess.com: Share -> PGN) or upload a .pgn file below..."></textarea>
+  <div style="margin-top:8px"><input type="file" id="file" accept=".pgn,.txt"></div>
+
+  <div class="row">
+   <div><label for="provider">AI Provider</label>
+    <select id="provider">
+     <option value="ollama">Local AI (Ollama — Offline)</option>
+     <option value="gemini">Gemini API (Cloud)</option>
+     <option value="none">None (Stockfish ratings only)</option>
+    </select>
+   </div>
+   <div><label for="explain">Explain Moves</label>
+    <select id="explain">
+     <option value="bad">Mistakes, misses &amp; blunders</option>
+     <option value="all">Also inaccuracies</option>
+     <option value="every">Every move (slow)</option>
+     <option value="none">None, ratings only</option>
+    </select>
+   </div>
+  </div>
+
+  <div id="ollama-opts" class="row">
+   <div><label for="model">Ollama Model</label><select id="model"></select><div class="hint" id="mhint">Requires Ollama installed &amp; running locally.</div></div>
+   <div><label for="depth">Stockfish Depth</label><input type="number" id="depth" value="18" min="8" max="24"><div class="hint">18 is balanced; 22+ is deeper.</div></div>
+  </div>
+
+  <div id="gemini-opts" class="row" style="display:none">
+   <div><label for="apiKey">Gemini API Key</label><input type="password" id="apiKey" placeholder="Paste your Gemini API key..."><div class="hint">Saved locally in your browser.</div></div>
+   <div><label for="geminiModel">Gemini Model</label>
+    <select id="geminiModel">
+     <option value="gemini-3.8-flash">gemini-3.8-flash</option>
+     <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
+    </select>
+    <div class="hint">Depth: <span id="gDepthLabel">18</span> (set in Depth field)</div>
+   </div>
+  </div>
+
+  <div class="row">
+   <div><label for="me">Your Username (optional)</label><input type="text" id="me" placeholder="e.g. HalalModeGuy"><div class="hint">Flips board to your side &amp; labels your moves "You".</div></div>
+   <div><label class="chk" style="margin-top:24px"><input type="checkbox" id="lite"><span style="font-weight:500">Fast Stockfish mode (lite)</span></label></div>
+  </div>
+
+  <div id="warn" class="warn-box" style="display:none"></div>
+  <button class="primary" id="go">Analyze Game</button>
+ </div>
+
+ <div class="card" id="prog" style="display:none">
+  <b id="phase">Working...</b>
+  <div class="bar"><div id="fill"></div></div>
+  <div class="log" id="plog"></div>
+  <div style="margin-top:10px"><button id="cancel">Cancel</button></div>
+ </div>
+</div>
+
+<div id="viewer">
+ <div class="vtop"><button id="again">&#8592; New game</button><select id="games" style="display:none;width:auto"></select></div>
+ <iframe id="frame" title="Chessification Board"></iframe>
+</div>
+
+<div class="modal-bg" id="dlModal">
+ <div class="modal">
+  <h2>Download Chessification</h2>
+  <p>Run Chessification on your computer with local Stockfish analysis.</p>
+  <div class="warn-box">
+   <b>Offline AI Notice:</b> Chessification only works offline if you have an AI installed with <b>Ollama</b> (for example, <code>ollama pull qwen3:8b</code>). Otherwise, select <b>Gemini API</b> when online.
+  </div>
+  <div class="modal-actions">
+   <button id="dlClose">Close</button>
+   <button class="primary" id="dlConfirm" style="width:auto;margin:0">Continue to Download</button>
+  </div>
+ </div>
+</div>
+
+<div class="credit-badge">Project by Mostafa Adel</div>
+
+<script>
+var $=function(i){return document.getElementById(i);};
+var jobId=null,timer=null;
+try{
+ $('me').value=localStorage.getItem('cr_me')||'';
+ $('apiKey').value=localStorage.getItem('cr_gkey')||'';
+ if(localStorage.getItem('cr_gmodel'))$('geminiModel').value=localStorage.getItem('cr_gmodel');
+}catch(e){}
+
+$('provider').onchange=function(){
+ var v=this.value;
+ $('ollama-opts').style.display=v==='ollama'?'grid':'none';
+ $('gemini-opts').style.display=v==='gemini'?'grid':'none';
+};
+
+fetch('/models').then(function(r){return r.json();}).then(function(j){
+ var sel=$('model');
+ if(!j.ok||!j.models.length){
+  $('warn').style.display='block';
+  $('warn').textContent='Offline AI Notice: Ollama was not detected. To run offline with AI explanations, install Ollama and run: ollama pull qwen3:8b — or switch AI Provider to Gemini API.';
+  sel.innerHTML='<option value="qwen3:8b">qwen3:8b (not detected)</option>';
+  return;
+ }
+ var pick=j.models.filter(function(n){return /^qwen3/.test(n);})[0]||j.models[0];
+ sel.innerHTML=j.models.map(function(n){return '<option value="'+n+'">'+n+'</option>';}).join('');
+ sel.value=pick;
+}).catch(function(){});
+
+$('file').onchange=function(){var f=this.files[0];if(!f)return;var r=new FileReader();r.onload=function(){$('pgn').value=r.result;};r.readAsText(f);};
+
+$('dlOpen').onclick=function(){$('dlModal').style.display='flex';};
+$('dlClose').onclick=function(){$('dlModal').style.display='none';};
+$('dlConfirm').onclick=function(){
+ $('dlModal').style.display='none';
+ alert('Build Chessification.exe locally with Node SEA (node --build-sea sea-config.json) or host your release .exe/zip link here.');
+};
+
+function show(id,on){$(id).style.display=on?'block':'none';}
+function setProgress(line){
+ var m=/(analysing position|re-checking deeper|explaining)[^0-9]*?(\d+)\/(\d+)/.exec(line||'');
+ if(m){
+  var a=+m[2],b=+m[3]||1;
+  var label=m[1]==='explaining'?'AI is explaining moves ':(m[1]==='re-checking deeper'?'Stockfish deep re-check ':'Stockfish is analysing ');
+  var pct=m[1]==='explaining'?(75+25*a/b):(m[1]==='re-checking deeper'?(50+25*a/b):(50*a/b));
+  $('phase').textContent=label+a+' / '+b;
+  $('fill').style.width=pct+'%';
+ } else if(line) $('phase').textContent=line.slice(0,95);
+}
+
+$('go').onclick=function(){
+ try{
+  localStorage.setItem('cr_me',$('me').value);
+  localStorage.setItem('cr_gkey',$('apiKey').value);
+  localStorage.setItem('cr_gmodel',$('geminiModel').value);
+ }catch(e){}
+ var prov=$('provider').value;
+ var chosenModel=prov==='gemini'?$('geminiModel').value:$('model').value;
+ $('go').disabled=true;
+ fetch('/start',{
+  method:'POST',
+  headers:{'Content-Type':'application/json'},
+  body:JSON.stringify({
+   pgn:$('pgn').value,
+   me:$('me').value.trim(),
+   provider:prov,
+   model:chosenModel,
+   apiKey:$('apiKey').value.trim(),
+   depth:$('depth').value,
+   explain:$('explain').value,
+   lite:$('lite').checked
+  })
+ }).then(function(r){return r.json();}).then(function(j){
+  if(j.error){alert(j.error);$('go').disabled=false;return;}
+  jobId=j.id;show('prog',true);$('fill').style.width='3%';$('plog').textContent='';$('phase').textContent='Starting Stockfish...';
+  timer=setInterval(poll,700);
+ }).catch(function(e){alert('Error: '+e.message);$('go').disabled=false;});
+};
+
+function poll(){
+ fetch('/status/'+jobId).then(function(r){return r.json();}).then(function(s){
+  setProgress(s.progress);$('plog').textContent=(s.log||[]).join('\n');
+  if(!s.done)return;
+  clearInterval(timer);$('go').disabled=false;
+  if(!s.files.length){show('prog',true);$('phase').innerHTML='<span class="err">'+(s.error||'Failed')+'</span>';return;}
+  openViewer(s.files);
+ });
+}
+
+function openViewer(files){
+ show('prog',false);$('setup').style.display='none';$('viewer').style.display='flex';
+ var g=$('games');g.innerHTML=files.map(function(f,i){return '<option value="'+f+'">Game '+(i+1)+' of '+files.length+'</option>';}).join('');
+ g.style.display=files.length>1?'inline-block':'none';
+ g.onchange=function(){$('frame').src='/result/'+jobId+'/'+g.value;};
+ $('frame').src='/result/'+jobId+'/'+files[0];
+}
+
+$('again').onclick=function(){$('viewer').style.display='none';$('setup').style.display='block';$('frame').src='about:blank';};
+$('cancel').onclick=function(){if(jobId)fetch('/cancel/'+jobId,{method:'POST'});clearInterval(timer);show('prog',false);$('go').disabled=false;};
+</script></body></html>`;
