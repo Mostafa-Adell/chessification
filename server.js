@@ -81,7 +81,8 @@ function startJob(opts) {
     OLLAMA,
   ];
   if (opts.model && opts.explain !== 'none') args.push('--model', opts.model);
-  if (opts.apiKey && opts.provider === 'gemini') args.push('--api-key', opts.apiKey);
+  if (opts.apiKey && opts.provider !== 'ollama' && opts.provider !== 'none') args.push('--api-key', opts.apiKey);
+  if (opts.baseUrl) args.push('--base-url', opts.baseUrl);
   if (opts.me) args.push('--me', opts.me);
   if (opts.lite) args.push('--lite');
 
@@ -149,14 +150,15 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(await readBody(req));
       const depth = Math.max(8, Math.min(24, parseInt(b.depth, 10) || 18));
       const explain = ['bad', 'all', 'every', 'none'].includes(b.explain) ? b.explain : 'bad';
-      const provider = ['ollama', 'gemini', 'none'].includes(b.provider) ? b.provider : 'ollama';
+      const provider = ['ollama', 'gemini', 'openai', 'deepseek', 'custom', 'none'].includes(b.provider) ? b.provider : 'ollama';
       const me = /^[\w.-]{0,40}$/.test(b.me || '') ? b.me || '' : '';
-      const model = /^[\w.:\/-]{1,80}$/.test(b.model || '') ? b.model : '';
+      const model = /^[\w.:\/-]{1,100}$/.test(b.model || '') ? b.model : '';
       const apiKey = String(b.apiKey || '').trim();
+      const baseUrl = String(b.baseUrl || '').trim();
       if (typeof b.pgn !== 'string' || !/[a-hKQRBNO][a-h1-8x=O-]*/.test(b.pgn) || b.pgn.length < 10) {
         return json(res, 400, { error: 'Paste or load a PGN first.' });
       }
-      const job = startJob({ pgn: b.pgn, depth, explain, provider, me, model, apiKey, lite: !!b.lite });
+      const job = startJob({ pgn: b.pgn, depth, explain, provider, me, model, apiKey, baseUrl, lite: !!b.lite });
       return json(res, 200, { id: job.id });
     }
     let m;
@@ -217,7 +219,7 @@ button.dl-btn:hover{background:#3b4b2c}
 button.primary{background:var(--accent);border-color:var(--accent);color:#fff;font-weight:700;width:100%;margin-top:14px;padding:11px}
 button.primary:hover:not(:disabled){background:var(--accent-hover)}
 button:disabled{opacity:.45;cursor:default}
-.page{max-width:740px;width:100%;margin:0 auto;padding:22px 16px 64px}
+.page{max-width:760px;width:100%;margin:0 auto;padding:22px 16px 64px}
 h1{font-size:24px;margin:4px 0 6px}
 .sub{color:var(--muted);margin:0 0 18px}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:18px;margin-bottom:14px;box-shadow:0 6px 20px rgba(0,0,0,.22)}
@@ -249,12 +251,12 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   <button class="dl-btn" id="dlOpen" title="Download Chessification">&#11015; Download</button>
   <div class="brand">&#9823; <span>Chessification</span></div>
  </div>
- <div class="hint" id="modeBadge" style="margin:0">Stockfish + Local AI / Gemini</div>
+ <div class="hint" id="modeBadge" style="margin:0">Stockfish + Any AI</div>
 </div>
 
 <div class="page" id="setup">
  <h1>Chessification</h1>
- <p class="sub">Analyze your games with Stockfish and get coaching explanations using a local Ollama AI model or the Gemini API.</p>
+ <p class="sub">Analyze your games with Stockfish and get coaching explanations using any local Ollama model or any cloud API key (Gemini, ChatGPT/OpenAI, DeepSeek, or custom).</p>
  <div class="card">
   <label for="pgn">Game (PGN)</label>
   <textarea id="pgn" placeholder="Paste PGN here (Chess.com: Share -> PGN) or upload a .pgn file below..."></textarea>
@@ -263,8 +265,11 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   <div class="row">
    <div><label for="provider">AI Provider</label>
     <select id="provider">
-     <option value="ollama">Local AI (Ollama — Offline)</option>
-     <option value="gemini">Gemini API (Cloud)</option>
+     <option value="ollama">Ollama (Any Local Model)</option>
+     <option value="gemini">Gemini API</option>
+     <option value="openai">OpenAI (ChatGPT API)</option>
+     <option value="deepseek">DeepSeek API</option>
+     <option value="custom">Custom OpenAI-Compatible API</option>
      <option value="none">None (Stockfish ratings only)</option>
     </select>
    </div>
@@ -279,18 +284,42 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   </div>
 
   <div id="ollama-opts" class="row">
-   <div><label for="model">Ollama Model</label><select id="model"></select><div class="hint" id="mhint">Requires Ollama installed &amp; running locally.</div></div>
-   <div><label for="depth">Stockfish Depth</label><input type="number" id="depth" value="18" min="8" max="24"><div class="hint">18 is balanced; 14–16 is faster in browser WASM.</div></div>
+   <div>
+    <label for="model">Ollama Model (any installed)</label>
+    <select id="model"></select>
+    <div class="hint" id="mhint">Automatically detects any installed Ollama model.</div>
+   </div>
+   <div>
+    <label for="depth">Stockfish Depth</label>
+    <input type="number" id="depth" value="18" min="8" max="24">
+    <div class="hint">18 is balanced; 14–16 is faster in browser WASM.</div>
+   </div>
   </div>
 
-  <div id="gemini-opts" class="row" style="display:none">
-   <div><label for="apiKey">Gemini API Key</label><input type="password" id="apiKey" placeholder="Paste your Gemini API key..."><div class="hint">Saved locally in your browser.</div></div>
-   <div><label for="geminiModel">Gemini Model</label>
-    <select id="geminiModel">
-     <option value="gemini-3.8-flash">gemini-3.8-flash</option>
-     <option value="gemini-3.5-flash-lite">gemini-3.5-flash-lite</option>
-    </select>
-    <div class="hint">Uses Depth setting above</div>
+  <div id="cloud-opts" style="display:none">
+   <div class="row">
+    <div>
+     <label for="apiKey">API Key</label>
+     <input type="password" id="apiKey" placeholder="Paste your Gemini, OpenAI, DeepSeek, or custom API key...">
+     <div class="hint">Saved locally in your browser.</div>
+    </div>
+    <div>
+     <label for="cloudModel">Model Name (any model ID)</label>
+     <input type="text" id="cloudModel" placeholder="e.g. gpt-4o-mini, deepseek-chat, gemini-2.5-flash">
+     <div class="hint" id="modelHint">Type any model supported by your key.</div>
+    </div>
+   </div>
+   <div id="baseUrlRow" class="row" style="display:none">
+    <div>
+     <label for="baseUrl">API Base URL</label>
+     <input type="text" id="baseUrl" placeholder="https://api.openai.com/v1">
+     <div class="hint">Requests go to &lt;Base URL&gt;/chat/completions.</div>
+    </div>
+    <div>
+     <label for="cloudDepth">Stockfish Depth</label>
+     <input type="number" id="cloudDepth" value="18" min="8" max="24">
+     <div class="hint">Synced with Stockfish depth.</div>
+    </div>
    </div>
   </div>
 
@@ -321,7 +350,7 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   <h2>Download Chessification</h2>
   <p>Run Chessification on your computer with local Stockfish analysis.</p>
   <div class="warn-box">
-   <b>Offline AI Notice:</b> Chessification only works offline if you have an AI installed with <b>Ollama</b> (for example, <code>ollama pull qwen3:8b</code>). Otherwise, select <b>Gemini API</b> when online.
+   <b>Offline AI Notice:</b> Chessification only works offline if you have an AI installed with <b>Ollama</b> (for example, <code>ollama pull llama3.2</code> or any model you prefer). Otherwise, use an API key when online.
   </div>
   <div class="modal-actions">
    <button id="dlClose">Close</button>
@@ -339,41 +368,82 @@ var $ = function(i){ return document.getElementById(i); };
 var isOnlineHosted = !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
 var jobId = null, timer = null, browserCancelled = false, activeBrowserEngine = null;
 
-if (isOnlineHosted) {
-  $('modeBadge').textContent = 'Browser WASM Stockfish + Gemini';
-  if ($('provider').value === 'ollama') {
-    $('provider').value = 'gemini';
-    $('ollama-opts').style.display = 'none';
-    $('gemini-opts').style.display = 'grid';
+var PRESET_MODELS = {
+  gemini: 'gemini-2.5-flash',
+  openai: 'gpt-4o-mini',
+  deepseek: 'deepseek-chat',
+  custom: 'gpt-4o-mini'
+};
+var PRESET_URLS = {
+  openai: 'https://api.openai.com/v1',
+  deepseek: 'https://api.deepseek.com',
+  custom: 'https://api.openai.com/v1'
+};
+
+function syncProviderUI() {
+  var prov = $('provider').value;
+  var isOllama = prov === 'ollama';
+  var isCloud = prov === 'gemini' || prov === 'openai' || prov === 'deepseek' || prov === 'custom';
+  $('ollama-opts').style.display = isOllama ? 'grid' : 'none';
+  $('cloud-opts').style.display = isCloud ? 'block' : 'none';
+  $('baseUrlRow').style.display = (prov === 'custom' || prov === 'openai' || prov === 'deepseek') ? 'grid' : 'none';
+  if (isCloud) {
+    if (!$('cloudModel').value) $('cloudModel').value = PRESET_MODELS[prov] || '';
+    if (!$('baseUrl').value && PRESET_URLS[prov]) $('baseUrl').value = PRESET_URLS[prov];
   }
 }
 
 try {
-  $('me').value = localStorage.getItem('cr_me') || '';
-  $('apiKey').value = localStorage.getItem('cr_gkey') || '';
-  if (localStorage.getItem('cr_gmodel')) $('geminiModel').value = localStorage.getItem('cr_gmodel');
+  if (localStorage.getItem('cr_me')) $('me').value = localStorage.getItem('cr_me');
+  if (localStorage.getItem('cr_prov')) $('provider').value = localStorage.getItem('cr_prov');
+  if (localStorage.getItem('cr_apikey')) $('apiKey').value = localStorage.getItem('cr_apikey');
+  if (localStorage.getItem('cr_model')) $('cloudModel').value = localStorage.getItem('cr_model');
+  if (localStorage.getItem('cr_baseurl')) $('baseUrl').value = localStorage.getItem('cr_baseurl');
 } catch (e) {}
 
+if (isOnlineHosted && !localStorage.getItem('cr_prov')) {
+  $('provider').value = 'gemini';
+}
+syncProviderUI();
+
 $('provider').onchange = function() {
-  var v = this.value;
-  $('ollama-opts').style.display = v === 'ollama' ? 'grid' : 'none';
-  $('gemini-opts').style.display = v === 'gemini' ? 'grid' : 'none';
+  var p = this.value;
+  if (PRESET_MODELS[p]) $('cloudModel').value = PRESET_MODELS[p];
+  if (PRESET_URLS[p]) $('baseUrl').value = PRESET_URLS[p];
+  syncProviderUI();
 };
 
-fetch('/models').then(function(r){ return r.json(); }).then(function(j){
-  var sel = $('model');
-  if (!j.ok || !j.models.length) {
-    if (!isOnlineHosted) {
-      $('warn').style.display = 'block';
-      $('warn').textContent = 'Offline AI Notice: Ollama was not detected. To run offline with AI explanations, install Ollama and run: ollama pull qwen3:8b — or switch AI Provider to Gemini API.';
-    }
-    sel.innerHTML = '<option value="qwen3:8b">qwen3:8b (not detected)</option>';
-    return;
+$('depth').oninput = function(){ $('cloudDepth').value = this.value; };
+$('cloudDepth').oninput = function(){ $('depth').value = this.value; };
+
+async function detectOllamaModels() {
+  var endpoints = ['http://localhost:11434/api/tags', '/models'];
+  for (var i = 0; i < endpoints.length; i++) {
+    try {
+      var r = await fetch(endpoints[i], { signal: AbortSignal.timeout(2500) });
+      if (!r.ok) continue;
+      var j = await r.json();
+      var models = Array.isArray(j.models)
+        ? j.models.map(function(m){ return typeof m === 'string' ? m : m.name; }).filter(Boolean)
+        : [];
+      if (models.length) {
+        var sel = $('model');
+        var saved = '';
+        try { saved = localStorage.getItem('cr_ollama_model') || ''; } catch (e) {}
+        sel.innerHTML = models.map(function(n){ return '<option value="' + n + '">' + n + '</option>'; }).join('');
+        sel.value = models.indexOf(saved) !== -1 ? saved : models[0];
+        $('warn').style.display = 'none';
+        return;
+      }
+    } catch (e) {}
   }
-  var pick = j.models.filter(function(n){ return /^qwen3/.test(n); })[0] || j.models[0];
-  sel.innerHTML = j.models.map(function(n){ return '<option value="' + n + '">' + n + '</option>'; }).join('');
-  sel.value = pick;
-}).catch(function(){});
+  $('model').innerHTML = '<option value="llama3.2">llama3.2 (Ollama not detected)</option>';
+  if ($('provider').value === 'ollama') {
+    $('warn').style.display = 'block';
+    $('warn').textContent = 'Offline AI Notice: Ollama was not detected. Install Ollama and pull any model (e.g. ollama pull llama3.2), or switch AI Provider to Gemini / OpenAI / DeepSeek.';
+  }
+}
+detectOllamaModels();
 
 $('file').onchange = function(){
   var f = this.files[0];
@@ -404,7 +474,7 @@ function setProgress(line){
   }
 }
 
-// ---------- Browser WASM Stockfish + Gemini Runner ----------
+// ---------- Browser WASM Stockfish + Multi-Provider AI ----------
 function createBrowserStockfish() {
   var worker = new Worker('/sf-worker.js');
   var listener = null;
@@ -443,27 +513,62 @@ function createBrowserStockfish() {
   return { send: send, waitFor: waitFor, analyzeFen: analyzeFen, terminate: terminate };
 }
 
-async function explainMoveBrowser(facts, apiKey, model) {
-  var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(model) + ':generateContent';
-  var res = await fetch(url, {
+async function explainMoveBrowser(facts, opts) {
+  var sys = 'You are Chessification\'s friendly chess coach explaining a move to a beginner (about 400 rating). Use ONLY the given facts. Write 2 to 4 short sentences in plain language. No headings or bullet points.';
+  if (opts.provider === 'gemini') {
+    var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(opts.model) + ':generateContent';
+    var res = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': opts.apiKey },
+      body: JSON.stringify({
+        system_instruction: { parts: [{ text: sys }] },
+        contents: [{ role: 'user', parts: [{ text: facts }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 280 }
+      })
+    });
+    if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
+    var j = await res.json();
+    return (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts && j.candidates[0].content.parts[0] && j.candidates[0].content.parts[0].text || '').trim();
+  }
+
+  if (opts.provider === 'openai' || opts.provider === 'deepseek' || opts.provider === 'custom') {
+    var rootUrl = (opts.baseUrl || PRESET_URLS[opts.provider] || 'https://api.openai.com/v1').replace(/\/$/, '');
+    var res2 = await fetch(rootUrl + '/chat/completions', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + opts.apiKey },
+      body: JSON.stringify({
+        model: opts.model,
+        temperature: 0.2,
+        max_tokens: 280,
+        messages: [{ role: 'system', content: sys }, { role: 'user', content: facts }]
+      })
+    });
+    if (!res2.ok) throw new Error(opts.provider + ' HTTP ' + res2.status);
+    var j2 = await res2.json();
+    return ((j2.choices && j2.choices[0] && j2.choices[0].message && j2.choices[0].message.content) || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+  }
+
+  var res3 = await fetch('http://localhost:11434/api/chat', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': apiKey },
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
-      system_instruction: { parts: [{ text: 'You are Chessification\'s friendly chess coach explaining a move to a beginner (about 400 rating). Use ONLY the given facts. Write 2 to 4 short sentences in plain language. No headings or bullet points.' }] },
-      contents: [{ role: 'user', parts: [{ text: facts }] }],
-      generationConfig: { temperature: 0.2, maxOutputTokens: 280 }
+      model: opts.model,
+      stream: false,
+      think: false,
+      options: { temperature: 0.2, num_ctx: 2048 },
+      messages: [{ role: 'system', content: sys }, { role: 'user', content: facts }]
     })
   });
-  if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
-  var j = await res.json();
-  return (j.candidates && j.candidates[0] && j.candidates[0].content && j.candidates[0].content.parts && j.candidates[0].content.parts[0] && j.candidates[0].content.parts[0].text || '').trim();
+  if (!res3.ok) throw new Error('Ollama HTTP ' + res3.status);
+  var j3 = await res3.json();
+  return ((j3.message && j3.message.content) || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
 function buildReviewHtmlBrowser(data) {
   var json = JSON.stringify(data).replace(/</g, '\\u003c');
   return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chessification Review</title><style>' +
     'body{margin:0;background:#262421;color:#f5f5f4;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:18px}' +
-    '.wrap{max-width:820px;margin:0 auto}.card{background:#302e2b;border:1px solid #423f3a;border-radius:12px;padding:16px;margin-bottom:14px}' +
+    '.wrap{max-width:840px;margin:0 auto}.card{background:#302e2b;border:1px solid #423f3a;border-radius:12px;padding:16px;margin-bottom:14px}' +
     'table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid #423f3a;text-align:left}' +
     '.credit{position:fixed;left:14px;bottom:10px;background:#1c1917;border:1px solid #44403c;color:#a8a29e;font-size:12px;padding:5px 11px;border-radius:999px}' +
     '</style></head><body><div class="wrap" id="app"></div><div class="credit">Project by Mostafa Adel</div>' +
@@ -555,20 +660,19 @@ async function runBrowserReview(opts) {
       }
 
       var wantCls = opts.explain === 'every' ? ORDER : opts.explain === 'all' ? ['Inaccuracy', 'Mistake', 'Miss', 'Blunder'] : opts.explain === 'bad' ? ['Mistake', 'Miss', 'Blunder'] : [];
-      var todo = (wantCls.length && opts.provider === 'gemini' && opts.apiKey)
-        ? rows.filter(function(r){ return wantCls.indexOf(r.cls) !== -1; })
-        : [];
+      var canExplain = wantCls.length && opts.provider !== 'none' && (opts.provider === 'ollama' || !!opts.apiKey);
+      var todo = canExplain ? rows.filter(function(r){ return wantCls.indexOf(r.cls) !== -1; }) : [];
 
       for (var k = 0; k < todo.length; k++) {
         if (browserCancelled) break;
         setProgress('explaining ' + (k + 1) + '/' + todo.length);
         try {
-          todo[k].why = await explainMoveBrowser(todo[k].facts, opts.apiKey, opts.model);
+          todo[k].why = await explainMoveBrowser(todo[k].facts, opts);
         } catch (err) {
           todo[k].why = '(Explanation error: ' + err.message + ')';
         }
-        if (k + 1 < todo.length) {
-          await new Promise(function(r){ setTimeout(r, 3500); });
+        if (opts.provider !== 'ollama' && k + 1 < todo.length) {
+          await new Promise(function(r){ setTimeout(r, 1200); });
         }
       }
 
@@ -578,7 +682,7 @@ async function runBrowserReview(opts) {
           black: headers.Black || 'Black',
           result: headers.Result || '',
           engine: 'Stockfish WASM (depth ' + opts.depth + ')',
-          model: todo.length ? opts.model : ''
+          model: todo.length ? (opts.provider + ':' + opts.model) : ''
         },
         moves: rows
       });
@@ -592,20 +696,27 @@ async function runBrowserReview(opts) {
 }
 
 $('go').onclick = async function() {
+  var prov = $('provider').value;
+  var chosenModel = prov === 'ollama' ? $('model').value : ($('cloudModel').value.trim() || PRESET_MODELS[prov] || 'gpt-4o-mini');
+  var baseUrl = $('baseUrl').value.trim() || PRESET_URLS[prov] || '';
+  var apiKey = $('apiKey').value.trim();
+
   try {
     localStorage.setItem('cr_me', $('me').value);
-    localStorage.setItem('cr_gkey', $('apiKey').value);
-    localStorage.setItem('cr_gmodel', $('geminiModel').value);
+    localStorage.setItem('cr_prov', prov);
+    localStorage.setItem('cr_apikey', apiKey);
+    localStorage.setItem('cr_model', chosenModel);
+    localStorage.setItem('cr_baseurl', baseUrl);
+    if (prov === 'ollama') localStorage.setItem('cr_ollama_model', chosenModel);
   } catch (e) {}
 
-  var prov = $('provider').value;
-  var chosenModel = prov === 'gemini' ? $('geminiModel').value : $('model').value;
   var payload = {
     pgn: $('pgn').value,
     me: $('me').value.trim(),
     provider: prov,
     model: chosenModel,
-    apiKey: $('apiKey').value.trim(),
+    apiKey: apiKey,
+    baseUrl: baseUrl,
     depth: $('depth').value,
     explain: $('explain').value,
     lite: $('lite').checked
