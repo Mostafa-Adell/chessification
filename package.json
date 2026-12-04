@@ -1,4 +1,8 @@
 {
+  "name": "chessification",
+  "version": "2.0.0",
+  "private": true,
+  "scripts": { "start": "node server.js" },
   "dependencies": {
     "chess.js": "^1.4.0",
     "stockfish": "^19.0.1"

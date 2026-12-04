@@ -6,6 +6,21 @@ const os = require('os');
 const crypto = require('crypto');
 const { spawn } = require('child_process');
 
+// ---------- load .env (no extra dependency) ----------
+try {
+  const envFile = path.join(__dirname, '.env');
+  if (fs.existsSync(envFile)) {
+    for (const line of fs.readFileSync(envFile, 'utf8').split(/\r?\n/)) {
+      if (line.trim().startsWith('#')) continue;
+      const m = /^\s*([A-Z0-9_]+)\s*=\s*(.*?)\s*$/i.exec(line);
+      if (!m) continue;
+      let v = m[2];
+      if ((v.startsWith('"') && v.endsWith('"')) || (v.startsWith("'") && v.endsWith("'"))) v = v.slice(1, -1);
+      if (process.env[m[1]] === undefined) process.env[m[1]] = v;
+    }
+  }
+} catch (e) {}
+
 const PORT = +process.env.PORT || 3000;
 const OLLAMA = (process.env.OLLAMA_URL || 'http://localhost:11434').replace(/\/$/, '');
 const ROOT = __dirname;
@@ -16,6 +31,81 @@ fs.mkdirSync(JOBS_DIR, { recursive: true });
 
 const jobs = {};
 const IS_VERCEL = !!process.env.VERCEL;
+
+// =====================================================================
+//  APP-PROVIDED AI KEY  (users do NOT need their own key)
+//  Put your key in the .env file (local) or in your host's environment
+//  variables (Vercel -> Project -> Settings -> Environment Variables):
+//      APP_AI_KEY=your-secret-key
+//      APP_AI_PROVIDER=gemini        (gemini | openai | deepseek | custom)
+//      APP_AI_MODEL=gemini-2.5-flash
+//      APP_AI_BASE_URL=              (only for a custom OpenAI-compatible provider)
+//  The key stays on the server. It is never sent to the browser.
+// =====================================================================
+const APP_AI = {
+  key: String(process.env.APP_AI_KEY || '').trim(),
+  provider: String(process.env.APP_AI_PROVIDER || 'gemini').toLowerCase(),
+  model: String(process.env.APP_AI_MODEL || '').trim(),
+  baseUrl: String(process.env.APP_AI_BASE_URL || '').trim().replace(/\/$/, ''),
+};
+const APP_DEFAULT_MODEL = { gemini: 'gemini-2.5-flash', openai: 'gpt-4o-mini', deepseek: 'deepseek-chat', custom: 'gpt-4o-mini' };
+const APP_DEFAULT_URL = { openai: 'https://api.openai.com/v1', deepseek: 'https://api.deepseek.com', custom: 'https://api.openai.com/v1' };
+if (!APP_AI.model) APP_AI.model = APP_DEFAULT_MODEL[APP_AI.provider] || 'gpt-4o-mini';
+if (!APP_AI.baseUrl) APP_AI.baseUrl = APP_DEFAULT_URL[APP_AI.provider] || '';
+const APP_AI_ENABLED = !!APP_AI.key && ['gemini', 'openai', 'deepseek', 'custom'].includes(APP_AI.provider);
+
+const COACH_SYSTEM = require('./public/review-core.js')(class {}).SYSTEM;
+
+// small per-IP limiter so strangers cannot burn your quota (in-memory; resets on restart)
+const RATE = { windowMs: 60 * 60 * 1000, max: +process.env.APP_AI_MAX_PER_HOUR || 250, hits: new Map() };
+function rateOk(ip) {
+  const now = Date.now();
+  const rec = RATE.hits.get(ip) || { n: 0, t: now };
+  if (now - rec.t > RATE.windowMs) { rec.n = 0; rec.t = now; }
+  rec.n++;
+  RATE.hits.set(ip, rec);
+  if (RATE.hits.size > 5000) for (const [k, v] of RATE.hits) if (now - v.t > RATE.windowMs) RATE.hits.delete(k);
+  return rec.n <= RATE.max;
+}
+function clientIp(req) {
+  return String(req.headers['x-forwarded-for'] || req.socket.remoteAddress || '').split(',')[0].trim();
+}
+function sameOrigin(req) {
+  const o = req.headers.origin;
+  if (!o) return true;
+  try { return new URL(o).host === req.headers.host; } catch (e) { return false; }
+}
+
+async function callAppAi(system, user) {
+  if (APP_AI.provider === 'gemini') {
+    const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(APP_AI.model)}:generateContent`;
+    const r = await fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': APP_AI.key },
+      signal: AbortSignal.timeout(30000),
+      body: JSON.stringify({
+        ...(system ? { system_instruction: { parts: [{ text: system }] } } : {}),
+        contents: [{ role: 'user', parts: [{ text: user }] }],
+        generationConfig: { temperature: 0.2, maxOutputTokens: 400 },
+      }),
+    });
+    if (!r.ok) throw new Error('AI provider HTTP ' + r.status);
+    const j = await r.json();
+    return (j.candidates?.[0]?.content?.parts?.[0]?.text || '').trim();
+  }
+  const r = await fetch(APP_AI.baseUrl + '/chat/completions', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Authorization: 'Bearer ' + APP_AI.key },
+    signal: AbortSignal.timeout(30000),
+    body: JSON.stringify({
+      model: APP_AI.model, temperature: 0.2, max_tokens: 400,
+      messages: [...(system ? [{ role: 'system', content: system }] : []), { role: 'user', content: user }],
+    }),
+  });
+  if (!r.ok) throw new Error('AI provider HTTP ' + r.status);
+  const j = await r.json();
+  return (j.choices?.[0]?.message?.content || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
+}
 
 const MIME = {
   '.js': 'application/javascript; charset=utf-8',
@@ -73,16 +163,26 @@ function startJob(opts) {
     pgnFile,
     '--depth',
     String(opts.depth),
+    '--deep',
+    String(opts.deep),
     '--provider',
-    opts.provider,
+    opts.provider === 'app' ? APP_AI.provider : opts.provider,
     '--explain',
     opts.explain,
     '--ollama',
     OLLAMA,
   ];
-  if (opts.model && opts.explain !== 'none') args.push('--model', opts.model);
-  if (opts.apiKey && opts.provider !== 'ollama' && opts.provider !== 'none') args.push('--api-key', opts.apiKey);
-  if (opts.baseUrl) args.push('--base-url', opts.baseUrl);
+  const childEnv = { ...process.env };
+  delete childEnv.APP_AI_KEY; // the analysis process only ever sees the key through AI_API_KEY, and only in app mode
+  if (opts.provider === 'app') {
+    args.push('--model', APP_AI.model);
+    if (APP_AI.baseUrl) args.push('--base-url', APP_AI.baseUrl);
+    childEnv.AI_API_KEY = APP_AI.key;
+  } else {
+    if (opts.model && opts.explain !== 'none') args.push('--model', opts.model);
+    if (opts.apiKey && opts.provider !== 'ollama' && opts.provider !== 'none') args.push('--api-key', opts.apiKey);
+    if (opts.baseUrl) args.push('--base-url', opts.baseUrl);
+  }
   if (opts.me) args.push('--me', opts.me);
   if (opts.lite) args.push('--lite');
 
@@ -99,7 +199,7 @@ function startJob(opts) {
     }
   };
 
-  const child = spawn(process.execPath, args, { cwd: ROOT, stdio: ['ignore', 'pipe', 'pipe'] });
+  const child = spawn(process.execPath, args, { cwd: ROOT, env: childEnv, stdio: ['ignore', 'pipe', 'pipe'] });
   job.child = child;
   child.stdout.on('data', feed);
   child.stderr.on('data', feed);
@@ -122,17 +222,32 @@ function startJob(opts) {
   return job;
 }
 
-const server = http.createServer(async (req, res) => {
+const handler = async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const p = url.pathname;
 
-    if (req.method === 'GET' && serveStatic(res, p)) {
+    if (req.method === 'GET' && p !== '/' && serveStatic(res, p)) {
       return;
     }
     if (req.method === 'GET' && (p === '/' || p === '/api/index.js')) {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(INDEX);
+    }
+    if (req.method === 'GET' && p === '/api/config') {
+      return json(res, 200, { appAi: APP_AI_ENABLED, appModel: APP_AI_ENABLED ? APP_AI.model : '' });
+    }
+    if (req.method === 'POST' && p === '/api/explain') {
+      if (!APP_AI_ENABLED) return json(res, 503, { error: 'The app AI key is not configured on the server.' });
+      if (!sameOrigin(req)) return json(res, 403, { error: 'Forbidden' });
+      if (!rateOk(clientIp(req))) return json(res, 429, { error: 'Too many AI requests from your network. Try again later.' });
+      const b = JSON.parse(await readBody(req, 20000));
+      let system = '', user = '';
+      if (b.mode === 'ask' && typeof b.prompt === 'string') user = b.prompt.slice(0, 6000);
+      else if (typeof b.facts === 'string') { system = COACH_SYSTEM; user = b.facts.slice(0, 6000); }
+      else return json(res, 400, { error: 'Bad request' });
+      try { return json(res, 200, { text: await callAppAi(system, user) }); }
+      catch (e) { return json(res, 502, { error: e.message }); }
     }
     if (req.method === 'GET' && p === '/models') {
       try {
@@ -150,7 +265,9 @@ const server = http.createServer(async (req, res) => {
       const b = JSON.parse(await readBody(req));
       const depth = Math.max(8, Math.min(24, parseInt(b.depth, 10) || 18));
       const explain = ['bad', 'all', 'every', 'none'].includes(b.explain) ? b.explain : 'bad';
-      const provider = ['ollama', 'gemini', 'openai', 'deepseek', 'custom', 'none'].includes(b.provider) ? b.provider : 'ollama';
+      const provider = ['ollama', 'gemini', 'openai', 'deepseek', 'custom', 'none', 'app'].includes(b.provider) ? b.provider : 'ollama';
+      if (provider === 'app' && !APP_AI_ENABLED) return json(res, 400, { error: 'The app AI key is not configured on the server (see .env).' });
+      const deep = b.deep === 0 || b.deep === '0' ? 0 : Math.max(0, Math.min(26, parseInt(b.deep, 10) || 22));
       const me = /^[\w.-]{0,40}$/.test(b.me || '') ? b.me || '' : '';
       const model = /^[\w.:\/-]{1,100}$/.test(b.model || '') ? b.model : '';
       const apiKey = String(b.apiKey || '').trim();
@@ -158,7 +275,7 @@ const server = http.createServer(async (req, res) => {
       if (typeof b.pgn !== 'string' || !/[a-hKQRBNO][a-h1-8x=O-]*/.test(b.pgn) || b.pgn.length < 10) {
         return json(res, 400, { error: 'Paste or load a PGN first.' });
       }
-      const job = startJob({ pgn: b.pgn, depth, explain, provider, me, model, apiKey, baseUrl, lite: !!b.lite });
+      const job = startJob({ pgn: b.pgn, depth, deep, explain, provider, me, model, apiKey, baseUrl, lite: !!b.lite });
       return json(res, 200, { id: job.id });
     }
     let m;
@@ -186,16 +303,19 @@ const server = http.createServer(async (req, res) => {
   } catch (e) {
     json(res, 500, { error: e.message });
   }
-});
+};
+const server = http.createServer(handler);
 
 if (!IS_VERCEL) {
   server.listen(PORT, '127.0.0.1', () => {
     console.log('Chessification running: http://localhost:' + PORT);
     console.log('Ollama: ' + OLLAMA + '   (Ctrl+C to stop)');
+    console.log('App AI key: ' + (APP_AI_ENABLED ? 'ON  (' + APP_AI.provider + ' / ' + APP_AI.model + ')' : 'not set  (add APP_AI_KEY to .env to enable the built-in AI)'));
   });
 }
 
-module.exports = server;
+module.exports = handler;
+module.exports.server = server;
 
 const INDEX = String.raw`<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
@@ -265,6 +385,7 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
   <div class="row">
    <div><label for="provider">AI Provider</label>
     <select id="provider">
+     <option value="app" id="appOpt" hidden>Chessification AI (built in, no key needed)</option>
      <option value="ollama">Ollama (Any Local Model)</option>
      <option value="gemini">Gemini API</option>
      <option value="openai">OpenAI (ChatGPT API)</option>
@@ -289,10 +410,22 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
     <select id="model"></select>
     <div class="hint" id="mhint">Automatically detects any installed Ollama model.</div>
    </div>
+   <div></div>
+  </div>
+
+  <div class="row">
+   <div>
+    <label for="deep">Accuracy mode</label>
+    <select id="deep">
+     <option value="22">Accurate: re-check tricky moves deeper (slower)</option>
+     <option value="0">Fast: single pass</option>
+    </select>
+    <div class="hint">Accurate mode matches Chess.com ratings more closely.</div>
+   </div>
    <div>
     <label for="depth">Stockfish Depth</label>
     <input type="number" id="depth" value="18" min="8" max="24">
-    <div class="hint">18 is balanced; 14–16 is faster in browser WASM.</div>
+    <div class="hint">18 is balanced; online (in your browser) it is capped at 20.</div>
    </div>
   </div>
 
@@ -361,11 +494,15 @@ textarea{min-height:150px;font-family:ui-monospace,Menlo,Consolas,monospace;font
 
 <div class="credit-badge">Project by Mostafa Adel</div>
 
+<script src="/review-core.js"></script>
 <script type="module">
-import { Chess } from 'https://esm.sh/chess.js@1.4.0';
+import { Chess } from '/chess.js'; // self-hosted copy (public/chess.js): no CDN needed, works offline
+var core = window.ChessCore(Chess);
 
 var $ = function(i){ return document.getElementById(i); };
-var isOnlineHosted = !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname);
+// Hosted (e.g. Vercel) = analyse inside the browser. Add ?browser=1 to force that mode locally.
+var isOnlineHosted = !/^(localhost|127\.0\.0\.1)$/i.test(window.location.hostname) || /[?&]browser=1/.test(window.location.search);
+var APP_AI_ON = false;
 var jobId = null, timer = null, browserCancelled = false, activeBrowserEngine = null;
 
 var PRESET_MODELS = {
@@ -382,6 +519,7 @@ var PRESET_URLS = {
 
 function syncProviderUI() {
   var prov = $('provider').value;
+  if (prov === 'app' && !APP_AI_ON) { prov = 'ollama'; $('provider').value = prov; }
   var isOllama = prov === 'ollama';
   var isCloud = prov === 'gemini' || prov === 'openai' || prov === 'deepseek' || prov === 'custom';
   $('ollama-opts').style.display = isOllama ? 'grid' : 'none';
@@ -402,9 +540,20 @@ try {
 } catch (e) {}
 
 if (isOnlineHosted && !localStorage.getItem('cr_prov')) {
-  $('provider').value = 'gemini';
+  $('provider').value = 'gemini'; // switched to the built-in AI below if the server has an app key
 }
 syncProviderUI();
+
+fetch('/api/config').then(function(r){ return r.json(); }).then(function(c){
+  if (!c || !c.appAi) return;
+  APP_AI_ON = true;
+  $('appOpt').hidden = false;
+  var saved = '';
+  try { saved = localStorage.getItem('cr_prov') || ''; } catch (e) {}
+  if (!saved || saved === 'app') $('provider').value = 'app';
+  syncProviderUI();
+  $('warn').style.display = 'none';
+}).catch(function(){});
 
 $('provider').onchange = function() {
   var p = this.value;
@@ -462,11 +611,11 @@ $('dlConfirm').onclick = function(){
 
 function show(id, on){ $(id).style.display = on ? 'block' : 'none'; }
 function setProgress(line){
-  var m = /(analysing position|re-checking deeper|explaining)[^0-9]*?(\d+)\/(\d+)/.exec(line || '');
+  var m = /(analysing position|re-checking deeper|explaining)[^\/]*?(\d+)\/(\d+)/.exec(line || '');
   if (m) {
     var a = +m[2], b = +m[3] || 1;
-    var label = m[1] === 'explaining' ? 'AI is explaining moves ' : 'Stockfish WASM analysing ';
-    var pct = m[1] === 'explaining' ? (75 + 25 * a / b) : (75 * a / b);
+    var label = m[1] === 'explaining' ? 'AI is explaining moves ' : m[1] === 're-checking deeper' ? 'Re-checking tricky moves deeper ' : 'Stockfish analysing ';
+    var pct = m[1] === 'explaining' ? (80 + 20 * a / b) : m[1] === 're-checking deeper' ? (60 + 20 * a / b) : (60 * a / b);
     $('phase').textContent = label + a + ' / ' + b;
     $('fill').style.width = pct + '%';
   } else if (line) {
@@ -475,21 +624,38 @@ function setProgress(line){
 }
 
 // ---------- Browser WASM Stockfish + Multi-Provider AI ----------
+// The engine is a plain web worker: /stockfish/stockfish-19-lite-single.js (+ .wasm next to it). Works on any static host.
+var ENGINE_URL = '/stockfish/stockfish-19-lite-single.js';
+
 function createBrowserStockfish() {
-  var worker = new Worker('/sf-worker.js');
-  var listener = null;
+  var worker, listener = null, failed = null, onFail = null;
+  try { worker = new Worker(ENGINE_URL); }
+  catch (e) { throw new Error('Could not start the Stockfish engine: ' + e.message); }
   worker.onmessage = function(e) {
-    if (e.data && e.data.type === 'uci' && listener) listener(e.data.line);
+    var line = typeof e.data === 'string' ? e.data : (e.data && e.data.data) || '';
+    if (listener) listener(String(line));
   };
-  function send(cmd) { worker.postMessage({ type: 'cmd', cmd: cmd }); }
-  function waitFor(cmd, re) {
-    return new Promise(function(resolve) {
-      listener = function(line) { if (re.test(line)) { listener = null; resolve(); } };
-      send(cmd);
+  worker.onerror = function(e) {
+    failed = 'The Stockfish engine files could not be loaded from ' + ENGINE_URL + ' (and its .wasm). ' + (e && e.message ? e.message : '');
+    if (onFail) onFail(new Error(failed));
+  };
+  function send(cmd) { worker.postMessage(cmd); }
+  function guard(executor, ms) {
+    return new Promise(function(resolve, reject) {
+      if (failed) return reject(new Error(failed));
+      var t = ms ? setTimeout(function(){ listener = null; reject(new Error('Stockfish did not answer in time. Try a lower depth or the Fast mode.')); }, ms) : null;
+      onFail = function(err){ if (t) clearTimeout(t); reject(err); };
+      executor(function(v){ if (t) clearTimeout(t); onFail = null; resolve(v); });
     });
   }
-  function analyzeFen(fen, depth) {
-    return new Promise(function(resolve) {
+  function waitFor(cmd, re) {
+    return guard(function(done) {
+      listener = function(line) { if (re.test(line)) { listener = null; done(); } };
+      send(cmd);
+    }, 30000);
+  }
+  function analyze(fen, depth) {
+    return guard(function(done) {
       var lines = {};
       listener = function(line) {
         if (line.startsWith('info') && line.includes(' pv ') && !/bound/.test(line)) {
@@ -499,22 +665,30 @@ function createBrowserStockfish() {
           lines[mpv] = { kind: sc[1], val: +sc[2], pv: line.split(' pv ')[1].trim().split(' ') };
         } else if (line.startsWith('bestmove')) {
           listener = null;
-          resolve({ lines: lines, best: line.split(' ')[1] });
+          done({ lines: lines, best: line.split(' ')[1] });
         }
       };
       send('position fen ' + fen);
       send('go depth ' + depth);
-    });
+    }, 0);
   }
-  function terminate() {
-    listener = null;
-    worker.postMessage({ type: 'terminate' });
-  }
-  return { send: send, waitFor: waitFor, analyzeFen: analyzeFen, terminate: terminate };
+  function newGame() { send('ucinewgame'); return waitFor('isready', /readyok/); }
+  function terminate() { listener = null; try { worker.terminate(); } catch (e) {} }
+  return { send: send, waitFor: waitFor, analyze: analyze, newGame: newGame, terminate: terminate };
 }
 
 async function explainMoveBrowser(facts, opts) {
-  var sys = 'You are Chessification\'s friendly chess coach explaining a move to a beginner (about 400 rating). Use ONLY the given facts. Write 2 to 4 short sentences in plain language. No headings or bullet points.';
+  var sys = core.SYSTEM;
+  if (opts.provider === 'app') {
+    var resA = await fetch('/api/explain', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ mode: 'coach', facts: facts })
+    });
+    var ja = await resA.json().catch(function(){ return {}; });
+    if (!resA.ok) throw new Error(ja.error || ('HTTP ' + resA.status));
+    return ja.text || '';
+  }
   if (opts.provider === 'gemini') {
     var url = 'https://generativelanguage.googleapis.com/v1beta/models/' + encodeURIComponent(opts.model) + ':generateContent';
     var res = await fetch(url, {
@@ -523,7 +697,7 @@ async function explainMoveBrowser(facts, opts) {
       body: JSON.stringify({
         system_instruction: { parts: [{ text: sys }] },
         contents: [{ role: 'user', parts: [{ text: facts }] }],
-        generationConfig: { temperature: 0.2, maxOutputTokens: 280 }
+        generationConfig: { temperature: 0.2, maxOutputTokens: 320 }
       })
     });
     if (!res.ok) throw new Error('Gemini HTTP ' + res.status);
@@ -539,7 +713,7 @@ async function explainMoveBrowser(facts, opts) {
       body: JSON.stringify({
         model: opts.model,
         temperature: 0.2,
-        max_tokens: 280,
+        max_tokens: 320,
         messages: [{ role: 'system', content: sys }, { role: 'user', content: facts }]
       })
     });
@@ -555,7 +729,7 @@ async function explainMoveBrowser(facts, opts) {
       model: opts.model,
       stream: false,
       think: false,
-      options: { temperature: 0.2, num_ctx: 2048 },
+      options: { temperature: 0.2, num_ctx: 4096 },
       messages: [{ role: 'system', content: sys }, { role: 'user', content: facts }]
     })
   });
@@ -564,35 +738,17 @@ async function explainMoveBrowser(facts, opts) {
   return ((j3.message && j3.message.content) || '').replace(/<think>[\s\S]*?<\/think>/g, '').trim();
 }
 
-function buildReviewHtmlBrowser(data) {
-  var json = JSON.stringify(data).replace(/</g, '\\u003c');
-  return '<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Chessification Review</title><style>' +
-    'body{margin:0;background:#262421;color:#f5f5f4;font:15px/1.5 system-ui,-apple-system,Segoe UI,Roboto,sans-serif;padding:18px}' +
-    '.wrap{max-width:840px;margin:0 auto}.card{background:#302e2b;border:1px solid #423f3a;border-radius:12px;padding:16px;margin-bottom:14px}' +
-    'table{width:100%;border-collapse:collapse;font-size:13px}th,td{padding:6px 8px;border-bottom:1px solid #423f3a;text-align:left}' +
-    '.credit{position:fixed;left:14px;bottom:10px;background:#1c1917;border:1px solid #44403c;color:#a8a29e;font-size:12px;padding:5px 11px;border-radius:999px}' +
-    '</style></head><body><div class="wrap" id="app"></div><div class="credit">Project by Mostafa Adel</div>' +
-    '<script type="application/json" id="d">' + json + '<\/script><script>' +
-    'var D=JSON.parse(document.getElementById("d").textContent);' +
-    'var rows=D.moves.map(function(m){return "<tr><td>"+m.no+"</td><td>"+(m.mover==="w"?"White":"Black")+"</td><td><b>"+m.san+"</b></td><td>"+m.cls+"</td><td>"+m.evText+"</td><td>"+m.bestSan+"</td><td>"+(m.why||"")+"</td></tr>";}).join("");' +
-    'document.getElementById("app").innerHTML="<div class=\\"card\\"><h2>"+D.meta.white+" vs "+D.meta.black+" ("+(D.meta.result||"?")+")</h2><p style=\\"color:#a8a29e\\">"+D.meta.engine+(D.meta.model?" &middot; "+D.meta.model:"")+"</p></div>" + ' +
-    '"<div class=\\"card\\"><table><thead><tr><th>#</th><th>Side</th><th>Move</th><th>Rating</th><th>Eval</th><th>Best</th><th>Coach Note</th></tr></thead><tbody>"+rows+"</tbody></table></div>";' +
-    '<\/script></body></html>';
-}
-
 async function runBrowserReview(opts) {
   browserCancelled = false;
   var games = opts.pgn.split(/\n\s*\n(?=\[Event )/).map(function(s){ return s.trim(); }).filter(Boolean);
   if (!games.length) throw new Error('Paste or load a PGN first.');
 
-  var W = function(cp){ return 1 / (1 + Math.exp(-0.00368208 * cp)); };
-  var cpOf = function(l){ return l.kind === 'mate' ? Math.sign(l.val) * 10000 : l.val; };
-  var NAME = { p: 'pawn', n: 'knight', b: 'bishop', r: 'rook', q: 'queen', k: 'king' };
-  var ORDER = ['Great', 'Best', 'Excellent', 'Good', 'Inaccuracy', 'Mistake', 'Miss', 'Blunder'];
-
   var sf = createBrowserStockfish();
   activeBrowserEngine = sf;
-  var htmlBlobs = [];
+  var urls = [];
+  var canExplain = opts.explain !== 'none' && opts.provider !== 'none' && (opts.provider === 'ollama' || opts.provider === 'app' || !!opts.apiKey);
+  var deep = parseInt(opts.deep, 10); if (!isFinite(deep)) deep = 22;
+  var depth = Math.min(parseInt(opts.depth, 10) || 16, 20); // lite engine in a browser: keep it practical
 
   try {
     setProgress('analysing position 0/1');
@@ -602,97 +758,33 @@ async function runBrowserReview(opts) {
 
     for (var gIdx = 0; gIdx < games.length; gIdx++) {
       if (browserCancelled) break;
-      var chess = new Chess();
-      chess.loadPgn(games[gIdx]);
-      var headers = chess.headers ? chess.headers() : (chess.getHeaders ? chess.getHeaders() : {});
-      var moves = chess.history({ verbose: true });
-      if (!moves.length) continue;
-
-      var fens = [moves[0].before].concat(moves.map(function(m){ return m.after; }));
-      sf.send('ucinewgame');
-      await sf.waitFor('isready', /readyok/);
-
-      var analyses = [];
-      for (var i = 0; i < fens.length; i++) {
-        if (browserCancelled) break;
-        setProgress('analysing position ' + i + '/' + (fens.length - 1));
-        var pos = new Chess(fens[i]);
-        if (pos.isGameOver()) {
-          analyses.push({ terminal: true, checkmate: pos.isCheckmate() });
-        } else {
-          analyses.push(await sf.analyzeFen(fens[i], opts.depth));
+      var out = await core.reviewGame(games[gIdx], {
+        engine: sf, depth: depth, deep: deep,
+        engineLabel: 'Stockfish 19 lite (in your browser)',
+        explain: canExplain ? async function(facts) {
+          var t = await explainMoveBrowser(facts, opts);
+          if (opts.provider !== 'ollama') await new Promise(function(r){ setTimeout(r, 1200); });
+          return t;
+        } : null,
+        explainMode: opts.explain,
+        provider: opts.provider, model: opts.model,
+        ollamaUrl: 'http://localhost:11434',
+        appApi: window.location.origin + '/api/explain',
+        me: opts.me,
+        shouldCancel: function(){ return browserCancelled; },
+        progress: function(kind, i, n, ms, text, dd) {
+          if (kind === 'analysing') setProgress('analysing position ' + i + '/' + n);
+          else if (kind === 'rechecking') setProgress('re-checking deeper (depth ' + dd + ') ' + i + '/' + n + ': ' + text);
+          else if (kind === 'explaining') setProgress('explaining ' + i + '/' + n + ': ' + text);
         }
-      }
-      if (browserCancelled) break;
-
-      var rows = [];
-      for (var i = 0; i < moves.length; i++) {
-        var m = moves[i], A = analyses[i], B = analyses[i + 1], mover = m.color;
-        var played = m.from + m.to + (m.promotion || '');
-        var bestLineObj = (A.lines && A.lines[1]) || { kind: 'cp', val: 0, pv: [] };
-        var epBest = W(cpOf(bestLineObj));
-        var isBest = played === A.best;
-        var epAfter = B.terminal ? (B.checkmate ? 1 : 0.5) : (1 - W(cpOf((B.lines && B.lines[1]) || { kind: 'cp', val: 0 })));
-        var loss = isBest ? 0 : Math.max(0, epBest - epAfter);
-
-        var cls;
-        if (loss > 0.20) cls = 'Blunder';
-        else if (loss > 0.10) cls = 'Mistake';
-        else if (loss > 0.05) cls = 'Inaccuracy';
-        else if (loss > 0.02) cls = 'Good';
-        else if (loss > 0 && !isBest) cls = 'Excellent';
-        else cls = 'Best';
-
-        var evAfter = B.terminal
-          ? (B.checkmate ? 'mate' : '0.00')
-          : (((mover === 'w' ? -1 : 1) * cpOf((B.lines && B.lines[1]) || { kind: 'cp', val: 0 })) / 100).toFixed(2);
-
-        rows.push({
-          no: Math.floor(i / 2) + 1,
-          mover: mover,
-          san: m.san,
-          cls: cls,
-          bestSan: A.best || '',
-          evText: evAfter,
-          why: '',
-          facts: 'Move ' + (Math.floor(i / 2) + 1) + ' by ' + (mover === 'w' ? 'White' : 'Black') + ': played ' + m.san + ' (' + (NAME[m.piece] || m.piece) + ' from ' + m.from + ' to ' + m.to + '), rated ' + cls + '. Engine best: ' + (A.best || '') + '. Win chance lost: ' + (loss * 100).toFixed(1) + '%.'
-        });
-      }
-
-      var wantCls = opts.explain === 'every' ? ORDER : opts.explain === 'all' ? ['Inaccuracy', 'Mistake', 'Miss', 'Blunder'] : opts.explain === 'bad' ? ['Mistake', 'Miss', 'Blunder'] : [];
-      var canExplain = wantCls.length && opts.provider !== 'none' && (opts.provider === 'ollama' || !!opts.apiKey);
-      var todo = canExplain ? rows.filter(function(r){ return wantCls.indexOf(r.cls) !== -1; }) : [];
-
-      for (var k = 0; k < todo.length; k++) {
-        if (browserCancelled) break;
-        setProgress('explaining ' + (k + 1) + '/' + todo.length);
-        try {
-          todo[k].why = await explainMoveBrowser(todo[k].facts, opts);
-        } catch (err) {
-          todo[k].why = '(Explanation error: ' + err.message + ')';
-        }
-        if (opts.provider !== 'ollama' && k + 1 < todo.length) {
-          await new Promise(function(r){ setTimeout(r, 1200); });
-        }
-      }
-
-      var html = buildReviewHtmlBrowser({
-        meta: {
-          white: headers.White || 'White',
-          black: headers.Black || 'Black',
-          result: headers.Result || '',
-          engine: 'Stockfish WASM (depth ' + opts.depth + ')',
-          model: todo.length ? (opts.provider + ':' + opts.model) : ''
-        },
-        moves: rows
       });
-      htmlBlobs.push(URL.createObjectURL(new Blob([html], { type: 'text/html' })));
+      if (out) urls.push(URL.createObjectURL(new Blob([out.html], { type: 'text/html' })));
     }
   } finally {
     sf.terminate();
     activeBrowserEngine = null;
   }
-  return htmlBlobs;
+  return urls;
 }
 
 $('go').onclick = async function() {
@@ -719,6 +811,7 @@ $('go').onclick = async function() {
     baseUrl: baseUrl,
     depth: $('depth').value,
     explain: $('explain').value,
+    deep: $('deep').value,
     lite: $('lite').checked
   };
 
@@ -743,7 +836,8 @@ $('go').onclick = async function() {
       $('frame').src = urls[0];
     } catch (e) {
       $('go').disabled = false;
-      $('phase').innerHTML = '<span class="err">' + e.message + '</span>';
+      if (e.message === 'cancelled') { show('prog', false); return; }
+      $('phase').innerHTML = '<span class="err">' + String(e.message).replace(/</g, '&lt;') + '</span>';
     }
     return;
   }
